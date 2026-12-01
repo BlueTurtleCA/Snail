@@ -1,12 +1,13 @@
-//! ACP transport, client facade and fs/terminal handler stubs.
+//! ACP transport, client facade and fs/terminal agent→client handlers.
 //!
-//! See `Plans/02-acp-stdio-transport.md` for the design.
+//! See `Plans/02-acp-stdio-transport.md` and `Plans/03-client-tools.md` for
+//! the design of the first two pieces and the tools respectively.
 //!
 //! - [`events`]: typed events surfaced from a `session/prompt` turn.
 //! - [`transport`]: line-delimited JSON-RPC over stdio (or any byte stream).
 //! - [`client`]: the `AcpClient` facade (initialize / session / prompt).
 //! - [`launcher`]: spawns and shuts down the agent subprocess.
-//! - [`tools`]: fs/terminal handler stubs (Plan 03 wires these for real).
+//! - [`tools`]: the fs/terminal handlers (`fs::handlers`, `terminal::handlers`).
 
 pub mod client;
 pub mod events;

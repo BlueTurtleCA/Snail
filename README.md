@@ -3,11 +3,11 @@
 Snail is an ACP client written in Rust — BYOA like Terrapin, but to the terminal.
 
 It speaks ACP (Agent Client Protocol) over stdio. The project is being built out
-in stages (see `Plans/`): Plan 01 is the scaffold and packaging baseline; Plan 02 is the ACP transport (client facade, launcher, `snail acp ping`).
+in stages (see `Plans/`): Plan 01 is the scaffold and packaging baseline; Plan 02 is the ACP transport (client facade, launcher, `snail acp ping`); Plan 03 is the client-side fs and terminal handlers (workspace-confined).
 
 ## Status
 
-Plan 02 implements the ACP transport in `src/acp/`: the stdio client (`initialize`, sessions, prompt streams, cancellation) plus `snail acp ping` as a development tool. See `Plans/02-acp-stdio-transport.md` for the design and `AGENTS.md` for development commands.
+Plan 03 implements the ACP transport and the fs/terminal handlers in `src/acp/`: the stdio client (`initialize`, sessions, prompt streams, cancellation), `snail acp ping` as a development tool, and the server-initiated `fs/read_text_file` / `fs/write_text_file` / `terminal/create` / `terminal/output` / `terminal/wait_for_exit` / `terminal/kill` / `terminal/release` requests. File and process access is mediated by the client, confined to the session's workspace root. See `Plans/03-client-tools.md` for the design and `AGENTS.md` for development commands.
 
 ## Install
 
@@ -46,3 +46,18 @@ snail acp ping --server-command "terrapin --server http://localhost:8080"
 The server command is read from `--server-command`, falling back to the
 `SNAIL_ACP_SERVER_COMMAND` environment variable. stderr from the server is forwarded line-by-line
 to the user's stderr so the agent's diagnostics stay visible.
+
+## Smoke test (real Terrapin)
+
+The end-to-end smoke test lives in `tests/smoke.rs` and is **not** run by default: it
+requires both `SNAIL_SMOKE=1` and a reachable ACP agent, via the same var `snail acp ping`
+uses:
+
+```sh
+SNAIL_SMOKE=1 SNAIL_ACP_SERVER_COMMAND="terrapin" cargo test --locked --test smoke -- --nocapture
+```
+
+It drives a real Terrapin through the default wiring (real fs/terminal handlers, wrapped in
+counters), asks the agent to write a file, run a command and read the file back, and asserts
+the calls went through the client. The test fails loudly if the agent falls back to its own
+local tools or if the model server is unreachable.

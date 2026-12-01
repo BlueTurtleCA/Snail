@@ -3,8 +3,16 @@
 //! Sits between the client and the transport over two `tokio::io::duplex`
 //! pairs (no subprocess). Configurable behavior so tests can exercise
 //! framing, id correlation, streamed chunks, cancellation and the fs/terminal
-//! stub path.
+//! handler path.
+//!
+//! Script steps (`Behavior::script`) are executed during the first
+//! `session/prompt`: the fake sends the request, waits for the client's
+//! reply, and records it in [`FakeAgent::recorded_replies`]. This is how the
+//! round-trip tests prove that a file read/write or a terminal command goes
+//! through the client (the real handlers) rather than the agent's local
+//! fallback.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,52 +23,57 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 
-/// What the fake does for one test.
-#[derive(Debug, Clone, Copy)]
-pub struct Behavior {
-    /// The prompt handler waits for a `session/cancel` notification (bounded by
-    /// `cancel_window`) before responding. Without this, it responds `end_turn`
-    /// immediately after the chunks.
-    pub wait_for_cancel: bool,
-    /// The fake sends `fs/read_text_file` during the first `session/prompt`.
-    pub send_fs_request: bool,
-    /// How long the prompt handler waits for a cancel before responding.
-    pub cancel_window: Duration,
-}
+/// Pending scripted-request replies awaiting the client's response.
+type Waiter = Arc<Mutex<HashMap<u64, (String, oneshot::Sender<RecordedReply>)>>>;
 
-impl Default for Behavior {
-    fn default() -> Self {
-        Behavior {
-            wait_for_cancel: false,
-            send_fs_request: false,
-            cancel_window: Duration::from_secs(2),
-        }
-    }
-}
-
-/// What the client sent back for the fake's `fs/read_text_file` request.
+/// A scripted fs/terminal request the fake sends during the first
+/// `session/prompt`.
 #[derive(Debug, Clone)]
-pub struct FsResponseRecord {
-    /// The `result` value, if the client sent a success.
+pub enum ScriptStep {
+    /// `fs/read_text_file` for the given path (relative or absolute).
+    FsReadTextFile { path: String },
+    /// `fs/write_text_file` for the given path and content.
+    FsWriteTextFile { path: String, content: String },
+    /// `terminal/create` with the given command/args (and optional cwd).
+    /// Later steps reference this step by its 0-based index via `terminal_index`.
+    TerminalCreate {
+        command: String,
+        args: Vec<String>,
+        cwd: Option<String>,
+    },
+    /// `terminal/output` for the terminal created in step `terminal_index`.
+    TerminalOutput { terminal_index: usize },
+    /// `terminal/wait_for_exit` for the terminal in step `terminal_index`.
+    TerminalWaitForExit { terminal_index: usize },
+    /// `terminal/kill` for the terminal in step `terminal_index`.
+    TerminalKill { terminal_index: usize },
+    /// `terminal/release` for the terminal in step `terminal_index`.
+    TerminalRelease { terminal_index: usize },
+}
+
+/// The client's reply to one of the fake's scripted requests.
+#[derive(Debug, Clone)]
+pub struct RecordedReply {
+    /// The method the fake called (e.g. "fs/read_text_file").
+    pub method: String,
+    /// The request id the fake used.
+    pub request_id: u64,
+    /// The `result` value, if the client sent a success. `None` on error.
     pub response: Option<Value>,
-    /// The `error` value, if the client sent a failure.
+    /// The `error` value, if the client sent a failure. `None` on success.
     pub error: Option<Value>,
 }
 
-/// The client-side pipes plus handles the test drives. All state is shared
-/// with the spawned fake task.
-pub struct FakeAgent {
-    /// Written to by the client (the transport's stdin).
-    pub client_stdin: DuplexStream,
-    /// Read from by the client (the transport's stdout).
-    pub client_stdout: DuplexStream,
-    /// Join handle for the fake task.
-    pub join: JoinHandle<()>,
-    /// Receives the client's response to the fake's `fs/read_text_file`
-    /// request (only when `Behavior::send_fs_request` was set).
-    pub fs_response: Option<oneshot::Receiver<FsResponseRecord>>,
-    /// Every method the client sent us (requests and notifications), in order.
-    pub logged_methods: Arc<Mutex<Vec<String>>>,
+/// What the fake does for one test.
+#[derive(Debug, Clone, Default)]
+pub struct Behavior {
+    /// The prompt handler waits for a `session/cancel` notification (bounded
+    /// by `cancel_window`) instead of responding `end_turn` directly.
+    pub wait_for_cancel: bool,
+    /// How long the prompt handler waits for a cancel before responding.
+    pub cancel_window: Option<Duration>,
+    /// fs/terminal requests the fake sends during the first prompt.
+    pub script: Vec<ScriptStep>,
 }
 
 /// Writes one line to the fake's stdout (the client's stdin is separate).
@@ -72,6 +85,21 @@ async fn write_line(writer: &Arc<AsyncMutex<DuplexStream>>, value: &Value) {
     let _ = guard.flush().await;
 }
 
+/// The client-side pipes plus handles the test drives. All state is shared
+/// with the spawned fake task.
+pub struct FakeAgent {
+    /// Written to by the client (the transport's stdin).
+    pub client_stdin: DuplexStream,
+    /// Read from by the client (the transport's stdout).
+    pub client_stdout: DuplexStream,
+    /// Join handle for the fake task.
+    pub join: JoinHandle<()>,
+    /// Every reply the fake's scripted requests received, in order.
+    pub recorded_replies: Arc<Mutex<Vec<RecordedReply>>>,
+    /// Every method the client sent us (requests and notifications), in order.
+    pub logged_methods: Arc<Mutex<Vec<String>>>,
+}
+
 /// Spawns the fake agent. The returned `FakeAgent` holds the two client-side
 /// pipes (owned by the transport) plus assertion handles.
 pub async fn spawn_fake(behavior: Behavior) -> FakeAgent {
@@ -81,24 +109,124 @@ pub async fn spawn_fake(behavior: Behavior) -> FakeAgent {
 
     let logged_methods: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let logged_in_task = logged_methods.clone();
-
-    let (fs_pending, fs_response_rx) = if behavior.send_fs_request {
-        let (tx, rx) = oneshot::channel();
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
+    let recorded_replies: Arc<Mutex<Vec<RecordedReply>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_in_task = recorded_replies.clone();
+    let waiters: Waiter = Arc::new(Mutex::new(HashMap::new()));
+    let waiters_in_task = waiters.clone();
 
     let join = tokio::spawn(async move {
-        run(server_read, writer, logged_in_task, fs_pending, behavior).await;
+        run(
+            server_read,
+            writer,
+            logged_in_task,
+            recorded_in_task,
+            waiters_in_task,
+            behavior,
+        )
+        .await;
     });
 
     FakeAgent {
         client_stdin,
         client_stdout,
         join,
-        fs_response: fs_response_rx,
+        recorded_replies,
         logged_methods,
+    }
+}
+
+/// Runs the scripted fs/terminal requests inside the first `session/prompt`.
+async fn run_script(
+    writer: Arc<AsyncMutex<DuplexStream>>,
+    replies: Arc<Mutex<Vec<RecordedReply>>>,
+    waiters: Waiter,
+    session_id: String,
+    script: Vec<ScriptStep>,
+) {
+    let mut terminal_ids: Vec<String> = Vec::new();
+    for (i, step) in script.iter().enumerate() {
+        let (method, params) = match step {
+            ScriptStep::FsReadTextFile { path } => (
+                "fs/read_text_file",
+                json!({ "sessionId": session_id, "path": path }),
+            ),
+            ScriptStep::FsWriteTextFile { path, content } => (
+                "fs/write_text_file",
+                json!({ "sessionId": session_id, "path": path, "content": content }),
+            ),
+            ScriptStep::TerminalCreate { command, args, cwd } => {
+                let mut p = json!({
+                    "sessionId": session_id,
+                    "command": command,
+                    "args": args,
+                });
+                if let Some(cwd) = cwd {
+                    p["cwd"] = json!(cwd);
+                }
+                ("terminal/create", p)
+            }
+            ScriptStep::TerminalOutput { terminal_index }
+            | ScriptStep::TerminalWaitForExit { terminal_index }
+            | ScriptStep::TerminalKill { terminal_index }
+            | ScriptStep::TerminalRelease { terminal_index } => {
+                let tid = terminal_ids
+                    .get(*terminal_index)
+                    .cloned()
+                    .unwrap_or_else(|| "MISSING-TERMINAL-ID".to_string());
+                let method = match step {
+                    ScriptStep::TerminalOutput { .. } => "terminal/output",
+                    ScriptStep::TerminalWaitForExit { .. } => "terminal/wait_for_exit",
+                    ScriptStep::TerminalKill { .. } => "terminal/kill",
+                    ScriptStep::TerminalRelease { .. } => "terminal/release",
+                    _ => unreachable!(),
+                };
+                (
+                    method,
+                    json!({ "sessionId": session_id, "terminalId": tid }),
+                )
+            }
+        };
+
+        let request_id = 9000 + i as u64;
+        let (tx, rx) = oneshot::channel::<RecordedReply>();
+        waiters
+            .lock()
+            .unwrap()
+            .insert(request_id, (method.to_string(), tx));
+
+        write_line(
+            &writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": method,
+                "params": params,
+            }),
+        )
+        .await;
+
+        let reply = match rx.await {
+            Ok(reply) => reply,
+            Err(_) => RecordedReply {
+                method: method.to_string(),
+                request_id,
+                response: None,
+                error: Some(json!({"code": -32000, "message": "response channel closed"})),
+            },
+        };
+
+        if method == "terminal/create" {
+            if let Some(tid) = reply
+                .response
+                .as_ref()
+                .and_then(|r| r.get("terminalId"))
+                .and_then(|t| t.as_str())
+            {
+                terminal_ids.push(tid.to_string());
+            }
+        }
+
+        replies.lock().unwrap().push(reply);
     }
 }
 
@@ -106,13 +234,11 @@ async fn run(
     server_read: DuplexStream,
     writer: Arc<AsyncMutex<DuplexStream>>,
     logged_methods: Arc<Mutex<Vec<String>>>,
-    fs_pending: Option<oneshot::Sender<FsResponseRecord>>,
+    recorded_replies: Arc<Mutex<Vec<RecordedReply>>>,
+    waiters: Waiter,
     behavior: Behavior,
 ) {
     let mut lines = BufReader::new(server_read).lines();
-    let mut prompt_fs: Option<(u64, oneshot::Sender<FsResponseRecord>)> =
-        fs_pending.map(|tx| (9001, tx));
-    let mut fs_sent = false;
     let mut pending_prompt: Option<(u64, String)> = None;
     let mut deadline: Option<Instant> = None;
 
@@ -212,25 +338,28 @@ async fn run(
                                     .await;
                                     sleep(Duration::from_millis(20)).await;
                                 }
-                                if behavior.send_fs_request && !fs_sent {
-                                    fs_sent = true;
-                                    if let Some((fs_id, _tx)) = &prompt_fs {
-                                        let fs_id = *fs_id;
-                                        write_line(
-                                            &writer,
-                                            &json!({
-                                                "jsonrpc": "2.0",
-                                                "id": fs_id,
-                                                "method": "fs/read_text_file",
-                                                "params": { "sessionId": session_id, "path": "/tmp/fake.txt" },
-                                            }),
+                                if !behavior.script.is_empty() {
+                                    let writer2 = writer.clone();
+                                    let replies2 = recorded_replies.clone();
+                                    let waiters2 = waiters.clone();
+                                    let session_id2 = session_id.clone();
+                                    let script = behavior.script.clone();
+                                    tokio::spawn(async move {
+                                        run_script(
+                                            writer2,
+                                            replies2,
+                                            waiters2,
+                                            session_id2,
+                                            script,
                                         )
                                         .await;
-                                    }
+                                    });
                                 }
                                 if behavior.wait_for_cancel {
                                     pending_prompt = Some((id.as_u64().unwrap(), session_id));
-                                    deadline = Some(Instant::now() + behavior.cancel_window);
+                                    deadline = Some(
+                                        Instant::now() + behavior.cancel_window.unwrap_or(Duration::from_secs(2)),
+                                    );
                                 } else {
                                     write_line(
                                         &writer,
@@ -281,17 +410,18 @@ async fn run(
                         }
                     }
                     (None, Some(id)) => {
-                        // Response to one of the fake's own requests
-                        // (fs/read_text_file). Route it to the test.
-                        let matches = prompt_fs
-                            .as_ref()
-                            .is_some_and(|(fs_id, _tx)| Some(*fs_id) == id.as_u64());
-                        if matches {
-                            if let Some((_, tx)) = prompt_fs.take() {
-                                let _ = tx.send(FsResponseRecord {
+                        // Response to one of the fake's own scripted requests
+                        // (fs/*, terminal/*). Route it to the waiting script task.
+                        if let Some(id_u64) = id.as_u64() {
+                            let tx = waiters.lock().unwrap().remove(&id_u64);
+                            if let Some((method, tx)) = tx {
+                                let reply = RecordedReply {
+                                    method,
+                                    request_id: id_u64,
                                     response: msg.get("result").cloned(),
                                     error: msg.get("error").cloned(),
-                                });
+                                };
+                                let _ = tx.send(reply);
                             }
                         }
                     }
@@ -318,8 +448,6 @@ async fn run(
             }
         }
     }
-
-    // The log was accumulated in place; nothing to flush.
 }
 
 /// Sleeps until the deadline.

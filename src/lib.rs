@@ -6,7 +6,7 @@
 //!
 //! Layout:
 //! - [`cli`]: clap subcommand definitions.
-//! - [`acp`]: transport, client facade, fs/terminal stubs, agent launcher.
+//! - [`acp`]: transport, client facade, fs/terminal handlers, agent launcher.
 //! - [`config`]: placeholder (Plan 04).
 
 pub mod acp;

@@ -1,6 +1,6 @@
 //! Fake-server round-trip tests: initialize → new_session → prompt (streamed
-//! chunks) → delete, prompt cancellation, load_session, the fs/terminal stub,
-//! and the unknown-method error path.
+//! chunks) → delete, prompt cancellation, load_session, fs/terminal handler
+//! round trips through the client, and the unknown-method error path.
 
 use std::time::Duration;
 
@@ -8,14 +8,10 @@ use serde_json::json;
 use snail::acp::{AcpClient, PromptEvent, Transport};
 
 mod fixtures;
-use fixtures::{Behavior, spawn_fake};
-
-/// Registers the fs/terminal stub handlers on the transport.
-async fn install_stubs(client: &AcpClient) {
-    for (method, handler) in snail::acp::tools::table() {
-        client.transport().register_handler(method, handler).await;
-    }
-}
+use fixtures::{
+    Behavior, FakeAgent, RecordedReply, ScriptStep, install_handlers, spawn_fake, temp_dir,
+    wait_for_replies,
+};
 
 /// Collects events from a stream until it closes, with a per-event timeout.
 async fn collect_events(
@@ -36,9 +32,16 @@ async fn collect_events(
 #[tokio::test]
 async fn round_trip_initialize_new_prompt_delete() {
     let fake = spawn_fake(Behavior::default()).await;
-    let transport = Transport::new(fake.client_stdin, fake.client_stdout);
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies: _,
+        logged_methods,
+    } = fake;
+    let transport = Transport::new(client_stdin, client_stdout);
     let client = AcpClient::new(transport);
-    install_stubs(&client).await;
+    install_handlers(&client).await;
 
     let info = client.initialize().await.expect("initialize failed");
     assert_eq!(info.protocol_version, 1);
@@ -70,7 +73,7 @@ async fn round_trip_initialize_new_prompt_delete() {
         .expect("delete failed");
 
     // Every client-sent method should be logged by the fake.
-    let logged = fake.logged_methods.lock().unwrap().clone();
+    let logged = logged_methods.lock().unwrap().clone();
     assert!(
         logged.contains(&"initialize".to_string()),
         "missing initialize: {logged:?}"
@@ -88,19 +91,27 @@ async fn round_trip_initialize_new_prompt_delete() {
         "missing session/delete: {logged:?}"
     );
 
-    fake.join.abort();
+    join.abort();
 }
 
 #[tokio::test]
 async fn prompt_cancelled_on_cancel_notification() {
     let fake = spawn_fake(Behavior {
         wait_for_cancel: true,
-        ..Default::default()
+        cancel_window: Some(Duration::from_secs(2)),
+        script: Vec::new(),
     })
     .await;
-    let transport = Transport::new(fake.client_stdin, fake.client_stdout);
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies: _,
+        logged_methods,
+    } = fake;
+    let transport = Transport::new(client_stdin, client_stdout);
     let client = AcpClient::new(transport);
-    install_stubs(&client).await;
+    install_handlers(&client).await;
 
     let session = client.new_session(".").await.expect("session/new failed");
     let mut stream = client
@@ -138,61 +149,26 @@ async fn prompt_cancelled_on_cancel_notification() {
     }
     assert!(saw_cancelled, "expected stop_reason cancelled");
 
-    let logged = fake.logged_methods.lock().unwrap().clone();
+    let logged = logged_methods.lock().unwrap().clone();
     assert!(
         logged.contains(&"session/cancel".to_string()),
         "fake never saw the cancel: {logged:?}"
     );
 
-    fake.join.abort();
-}
-
-#[tokio::test]
-async fn fs_read_text_file_stub_returns_not_implemented() {
-    let mut fake = spawn_fake(Behavior {
-        send_fs_request: true,
-        ..Default::default()
-    })
-    .await;
-    let transport = Transport::new(fake.client_stdin, fake.client_stdout);
-    let client = AcpClient::new(transport);
-    install_stubs(&client).await;
-
-    let session = client.new_session(".").await.expect("session/new failed");
-    let mut stream = client
-        .prompt(&session, "hello")
-        .await
-        .expect("session/prompt failed");
-    let _ = collect_events(&mut stream, Duration::from_secs(5)).await;
-
-    let record = tokio::time::timeout(Duration::from_secs(5), fake.fs_response.take().unwrap())
-        .await
-        .expect("timed out waiting for the fs response")
-        .expect("fs response channel closed");
-
-    assert!(
-        record.response.is_none(),
-        "expected no success payload, got: {record:?}"
-    );
-    let error = record
-        .error
-        .as_ref()
-        .expect("expected an error response")
-        .clone();
-    assert_eq!(error["code"], -32603, "expected -32603, got: {error}");
-    let message = error["message"].as_str().unwrap_or("");
-    assert!(
-        message.contains("not implemented"),
-        "expected not-implemented message, got: {message}"
-    );
-
-    fake.join.abort();
+    join.abort();
 }
 
 #[tokio::test]
 async fn load_session_returns_the_echoed_id() {
     let fake = spawn_fake(Behavior::default()).await;
-    let transport = Transport::new(fake.client_stdin, fake.client_stdout);
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies: _,
+        logged_methods: _,
+    } = fake;
+    let transport = Transport::new(client_stdin, client_stdout);
     let client = AcpClient::new(transport);
 
     let sid = client
@@ -201,13 +177,20 @@ async fn load_session_returns_the_echoed_id() {
         .expect("session/load failed");
     assert_eq!(sid, "sess-loaded");
 
-    fake.join.abort();
+    join.abort();
 }
 
 #[tokio::test]
 async fn unknown_method_error_response_is_propagated() {
     let fake = spawn_fake(Behavior::default()).await;
-    let transport = Transport::new(fake.client_stdin, fake.client_stdout);
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies: _,
+        logged_methods: _,
+    } = fake;
+    let transport = Transport::new(client_stdin, client_stdout);
     let client = AcpClient::new(transport);
 
     let result = tokio::time::timeout(
@@ -227,5 +210,179 @@ async fn unknown_method_error_response_is_propagated() {
         "expected method-not-found, got: {err}"
     );
 
-    fake.join.abort();
+    join.abort();
+}
+
+#[tokio::test]
+async fn fs_read_text_file_round_trip_through_handlers() {
+    let workspace = temp_dir("fs-read-rt");
+    std::fs::write(workspace.join("probe.txt"), "hello world").expect("write probe");
+
+    let fake = spawn_fake(Behavior {
+        script: vec![ScriptStep::FsReadTextFile {
+            path: "probe.txt".to_string(),
+        }],
+        ..Default::default()
+    })
+    .await;
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies,
+        logged_methods: _,
+    } = fake;
+    let transport = Transport::new(client_stdin, client_stdout);
+    let client = AcpClient::new(transport);
+    install_handlers(&client).await;
+
+    let session = client
+        .new_session(workspace.to_string_lossy().as_ref())
+        .await
+        .expect("session/new failed");
+    let mut stream = client
+        .prompt(&session, "hello")
+        .await
+        .expect("session/prompt failed");
+
+    let replies = wait_for_replies(&recorded_replies, 1, Duration::from_secs(5)).await;
+    let reply = find_reply(&replies, "fs/read_text_file");
+    assert_eq!(
+        reply.response.as_ref().unwrap()["content"],
+        "hello world",
+        "unexpected read result: {reply:?}"
+    );
+
+    // Drain the stream so the pump task doesn't leak.
+    let _ = collect_events(&mut stream, Duration::from_secs(2)).await;
+    join.abort();
+}
+
+#[tokio::test]
+async fn fs_write_text_file_round_trip_through_handlers() {
+    let workspace = temp_dir("fs-write-rt");
+
+    let fake = spawn_fake(Behavior {
+        script: vec![ScriptStep::FsWriteTextFile {
+            path: "written.txt".to_string(),
+            content: "hello from the client".to_string(),
+        }],
+        ..Default::default()
+    })
+    .await;
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies,
+        logged_methods: _,
+    } = fake;
+    let transport = Transport::new(client_stdin, client_stdout);
+    let client = AcpClient::new(transport);
+    install_handlers(&client).await;
+
+    let session = client
+        .new_session(workspace.to_string_lossy().as_ref())
+        .await
+        .expect("session/new failed");
+    let mut stream = client
+        .prompt(&session, "write a file")
+        .await
+        .expect("session/prompt failed");
+
+    let replies = wait_for_replies(&recorded_replies, 1, Duration::from_secs(5)).await;
+    let reply = find_reply(&replies, "fs/write_text_file");
+    assert!(
+        reply.error.is_none(),
+        "expected success, got error: {reply:?}"
+    );
+
+    let content = std::fs::read_to_string(workspace.join("written.txt")).expect("written file");
+    assert_eq!(content, "hello from the client");
+
+    let _ = collect_events(&mut stream, Duration::from_secs(2)).await;
+    join.abort();
+}
+
+/// Finds the first recorded reply for a method, panicking if absent.
+fn find_reply<'a>(replies: &'a [RecordedReply], method: &str) -> &'a RecordedReply {
+    replies
+        .iter()
+        .find(|r| r.method == method)
+        .unwrap_or_else(|| panic!("no {method} reply, got: {replies:?}"))
+}
+
+#[tokio::test]
+async fn terminal_create_wait_release_round_trip_through_client() {
+    let workspace = temp_dir("term-rt");
+
+    let (command, args): (&str, Vec<&str>) = if cfg!(windows) {
+        ("cmd", vec!["/c", "echo hello-terminal"])
+    } else {
+        ("sh", vec!["-c", "echo hello-terminal"])
+    };
+
+    let fake = spawn_fake(Behavior {
+        script: vec![
+            ScriptStep::TerminalCreate {
+                command: command.to_string(),
+                args: args.into_iter().map(String::from).collect(),
+                cwd: None,
+            },
+            ScriptStep::TerminalWaitForExit { terminal_index: 0 },
+            ScriptStep::TerminalRelease { terminal_index: 0 },
+        ],
+        ..Default::default()
+    })
+    .await;
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies,
+        logged_methods: _,
+    } = fake;
+    let transport = Transport::new(client_stdin, client_stdout);
+    let client = AcpClient::new(transport);
+    install_handlers(&client).await;
+
+    let session = client
+        .new_session(workspace.to_string_lossy().as_ref())
+        .await
+        .expect("session/new failed");
+    let mut stream = client
+        .prompt(&session, "run a command")
+        .await
+        .expect("session/prompt failed");
+
+    let replies = wait_for_replies(&recorded_replies, 3, Duration::from_secs(10)).await;
+    assert!(
+        replies.len() >= 3,
+        "expected at least 3 terminal replies, got: {replies:?}"
+    );
+
+    let create = find_reply(&replies, "terminal/create");
+    assert!(create.error.is_none(), "create failed: {create:?}");
+    let terminal_id = create.response.as_ref().unwrap()["terminalId"]
+        .as_str()
+        .expect("terminalId")
+        .to_string();
+    assert!(
+        terminal_id.starts_with("term-"),
+        "unexpected id: {terminal_id}"
+    );
+
+    let wait = find_reply(&replies, "terminal/wait_for_exit");
+    assert!(wait.error.is_none(), "wait failed: {wait:?}");
+    assert_eq!(
+        wait.response.as_ref().unwrap()["exitCode"],
+        0,
+        "unexpected wait result: {wait:?}"
+    );
+
+    let release = find_reply(&replies, "terminal/release");
+    assert!(release.error.is_none(), "release failed: {release:?}");
+
+    let _ = collect_events(&mut stream, Duration::from_secs(2)).await;
+    join.abort();
 }

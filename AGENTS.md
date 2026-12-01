@@ -14,15 +14,19 @@ Development notes for Snail. Everything below is the exact, CI-enforced workflow
 - `src/lib.rs` — crate root: re-exports and crate-level docs.
 - `src/cli.rs` — clap subcommand definitions (the four future subcommands: `ui`,
   `run`, `queue`, `acp`).
-- `src/acp/` — ACP transport: events, transport, client facade, launcher, fs/terminal stubs.
+- `src/acp/` — ACP transport: events, transport, client facade, launcher, fs/terminal handlers.
   - `src/acp/transport.rs` — line-delimited JSON-RPC over byte streams (framing, id correlation, timeouts, handlers).
   - `src/acp/client.rs` — the AcpClient facade (initialize / sessions / prompt / cancel / delete).
   - `src/acp/events.rs` — typed session/update events.
   - `src/acp/launcher.rs` — spawns and shuts down the agent subprocess (stderr forwarding, graceful stop).
-  - `src/acp/tools/mod.rs` — fs/terminal stub handlers (Plan 03 wires these for real).
+  - `src/acp/tools/mod.rs` — fs/terminal handler registry (Plan 03).
+  - `src/acp/tools/registry.rs` — session → workspace table and path normalization.
+  - `src/acp/tools/fs.rs` — `fs/read_text_file` / `fs/write_text_file` (workspace-confined, UTF-8, 10 MB cap, atomic writes).
+  - `src/acp/tools/terminal.rs` — `terminal/create|output|wait_for_exit|kill|release` (rolling output buffer, session-scoped registry).
 - `src/config.rs` — configuration placeholder (Plan 04).
-- `tests/` — integration tests (transport framing/id correlation, fake-server round trip, CLI).
-- `tests/fixtures/` — the in-process fake ACP agent fixture.
+- `tests/` — integration tests (transport framing/id correlation, fake-server round trip, fs/terminal handlers, CLI, smoke).
+- `tests/fixtures/` — the in-process fake ACP agent fixture and shared test helpers.
+- `tests/smoke.rs` — real-Terrapin smoke test (gated on `SNAIL_SMOKE=1` + `SNAIL_ACP_SERVER_COMMAND`).
 - `Plans/` — the roadmap; each plan is implemented before the next starts.
 
 ## Commands (exact CI commands)
@@ -38,6 +42,9 @@ cargo build --locked --release
 
 To fix formatting: `cargo fmt`.
 To regenerate docs: `cargo doc --no-deps`.
+
+The real-Terrapin smoke test is not part of the default suite; run it with
+`SNAIL_SMOKE=1 SNAIL_ACP_SERVER_COMMAND="<terrapin command>" cargo test --locked --test smoke -- --nocapture`.
 
 ## Rules
 

@@ -2,6 +2,8 @@
 //!
 //! Plan 01: parse args, dispatch. Plan 02: `acp ping` launches a server and
 //! runs `initialize` to prove the whole path against a real Terrapin.
+//! Plan 03: `acp ping` installs the real fs/terminal handlers, so the client
+//! mediates every file and process the agent wants to run.
 //! The remaining subcommands (`ui`, `run`, `queue`) are unimplemented
 //! placeholders until their plans land.
 
@@ -91,8 +93,15 @@ async fn run_ping(args: &PingArgs) -> i32 {
     let transport = Transport::new(stdin, stdout);
     let client = AcpClient::new(transport);
 
-    // Install the fs/terminal stub handlers (Plan 03 wires these for real).
-    for (method, handler) in tools::table() {
+    // Install the real fs/terminal handlers (Plan 03): file reads/writes and
+    // process spawning are mediated by the client, confined to the session's
+    // workspace root.
+    for (method, handler) in tools::fs::handlers(client.workspace_table()) {
+        client.transport().register_handler(method, handler).await;
+    }
+    for (method, handler) in
+        tools::terminal::handlers(client.workspace_table(), client.terminal_registry())
+    {
         client.transport().register_handler(method, handler).await;
     }
 

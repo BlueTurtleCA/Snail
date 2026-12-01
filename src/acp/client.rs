@@ -1,9 +1,14 @@
 //! The `AcpClient` facade: a thin, typed wrapper over the [`Transport`].
 //!
-//! Implements the clientâ†’agent methods from the ACP protocol (protocol
+//! Implements the client→agent methods from the ACP protocol (protocol
 //! version 1): `initialize`, `session/new`, `session/load`, `session/prompt`,
 //! `session/cancel` and `session/delete`. The fs/terminal handlers (Plan 03)
-//! are stubbed as "not implemented" errors.
+//! are implemented for real (Plan 03).
+//!
+//! Also owns the two pieces of client-side state the fs/terminal tools need:
+//! the [`SessionTable`] (session id to workspace root) and the
+//! [`TerminalRegistry`] (live terminal entries). `new_session`/`load_session`
+//! record the cwd; the handlers are built from the same tables.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::events::{PromptEvent, parse_update};
+use super::tools::{SessionTable, terminal::TerminalRegistry};
 use super::transport::{DEFAULT_TIMEOUT, Transport, TransportError};
 
 /// The `initialize` result, parsed and verified.
@@ -59,6 +65,8 @@ pub struct AcpClient {
 
 struct AcpInner {
     transport: Transport,
+    session_table: SessionTable,
+    terminal_registry: TerminalRegistry,
     shut_down: AtomicBool,
 }
 
@@ -68,6 +76,8 @@ impl AcpClient {
         Self {
             inner: Arc::new(AcpInner {
                 transport,
+                session_table: SessionTable::new(),
+                terminal_registry: TerminalRegistry::new(),
                 shut_down: AtomicBool::new(false),
             }),
         }
@@ -76,6 +86,16 @@ impl AcpClient {
     /// The underlying transport (e.g. to register fs/terminal handlers).
     pub fn transport(&self) -> Transport {
         self.inner.transport.clone()
+    }
+
+    /// The session-id → workspace root table the fs/terminal handlers read.
+    pub fn workspace_table(&self) -> SessionTable {
+        self.inner.session_table.clone()
+    }
+
+    /// The live-terminal registry the terminal handlers use.
+    pub fn terminal_registry(&self) -> TerminalRegistry {
+        self.inner.terminal_registry.clone()
     }
 
     /// Sends `initialize`, verifies the agent's response and returns the
@@ -130,7 +150,9 @@ impl AcpClient {
         })
     }
 
-    /// Sends `session/new` for the given working directory.
+    /// Sends `session/new` for the given working directory. The cwd is
+    /// recorded in the session table so the fs/terminal handlers can confine
+    /// paths to it.
     pub async fn new_session(&self, cwd: &str) -> Result<String, TransportError> {
         let params = json!({"cwd": cwd});
         let result = self
@@ -138,7 +160,9 @@ impl AcpClient {
             .transport
             .send_request_and_wait("session/new", &params, DEFAULT_TIMEOUT)
             .await?;
-        result_session_id(&result)
+        let session_id = result_session_id(&result)?;
+        self.inner.session_table.insert(&session_id, cwd);
+        Ok(session_id)
     }
 
     /// Sends `session/load` for an existing session (optionally with a cwd).
@@ -158,7 +182,11 @@ impl AcpClient {
             .transport
             .send_request_and_wait("session/load", &params, DEFAULT_TIMEOUT)
             .await?;
-        result_session_id(&result)
+        let session_id = result_session_id(&result)?;
+        if let Some(cwd) = cwd {
+            self.inner.session_table.insert(&session_id, cwd);
+        }
+        Ok(session_id)
     }
 
     /// Sends `session/prompt` and returns a stream of typed events.
@@ -225,7 +253,7 @@ impl AcpClient {
         })
     }
 
-    /// Sends `session/cancel` (fire-and-forget notification â€” no response).
+    /// Sends `session/cancel` (fire-and-forget notification — no response).
     pub async fn cancel_session(&self, session_id: &str) -> Result<(), TransportError> {
         self.inner
             .transport
@@ -234,7 +262,7 @@ impl AcpClient {
     }
 
     /// Sends `session/delete` and best-effort awaits the response (short
-    /// timeout, errors swallowed â€” the session is gone server-side whether or
+    /// timeout, errors swallowed — the session is gone server-side whether or
     /// not this call sees the result).
     pub async fn delete_session(&self, session_id: &str) -> Result<(), TransportError> {
         let result = self
@@ -253,7 +281,7 @@ impl AcpClient {
     }
 
     /// Aborts the dispatcher and closes the transport. Safe to call more than
-    /// once. The agent subprocess is NOT killed here â€” use the launcher's
+    /// once. The agent subprocess is NOT killed here — use the launcher's
     /// shutdown for that.
     pub async fn shutdown(&self) {
         self.inner.shut_down.store(true, Ordering::SeqCst);
