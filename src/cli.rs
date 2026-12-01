@@ -1,10 +1,10 @@
 //! CLI definition for the `snail` binary (clap, derive API).
 //!
-//! Plan 01 defines the *shape* of the CLI only: the four subcommands below
-//! exist so that help output lists them, and each is an `unimplemented!`
-//! placeholder until its plan lands. Plans 02–05 wire up each subcommand.
+//! Plan 01 defines the four top-level subcommands; Plan 02 wires up `acp ping`.
+//! The remaining subcommands (`ui`, `run`, `queue`) remain unimplemented
+//! placeholders until their plans land.
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 /// A terminal ACP client (BYOA, like Terrapin, but for the terminal).
 #[derive(Debug, Parser)]
@@ -15,7 +15,7 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
-/// Future subcommands. Each is a placeholder until its plan lands.
+/// Top-level subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Launch the interactive terminal UI.
@@ -24,6 +24,27 @@ pub enum Command {
     Run,
     /// Manage the job queue.
     Queue,
-    /// ACP transport dev tooling (e.g. `acp ping`).
-    Acp,
+    /// ACP transport dev tooling.
+    Acp {
+        /// ACP dev tooling subcommand.
+        #[command(subcommand)]
+        command: Option<AcpSubcommand>,
+    },
+}
+
+/// Subcommands under `acp`.
+#[derive(Debug, Subcommand)]
+pub enum AcpSubcommand {
+    /// Launch the configured server and run `initialize` (dev tool).
+    Ping(PingArgs),
+}
+
+/// Arguments for `acp ping`.
+#[derive(Debug, Args)]
+pub struct PingArgs {
+    /// Command line of the ACP server to launch, e.g.
+    /// `"terrapin --server http://localhost:8080"`.
+    /// Falls back to the `SNAIL_ACP_SERVER_COMMAND` environment variable.
+    #[arg(long, value_name = "COMMAND")]
+    pub server_command: Option<String>,
 }

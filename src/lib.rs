@@ -4,10 +4,12 @@
 //! It speaks ACP (Agent Client Protocol) over stdio and is being built out in
 //! stages — see the `Plans/` directory for the roadmap.
 //!
-//! Layout (Plan 01 scaffold):
+//! Layout:
 //! - [`cli`]: clap subcommand definitions.
+//! - [`acp`]: transport, client facade, fs/terminal stubs, agent launcher.
 //! - [`config`]: placeholder (Plan 04).
 
+pub mod acp;
 pub mod cli;
 pub mod config;
 

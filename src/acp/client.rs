@@ -1,0 +1,288 @@
+//! The `AcpClient` facade: a thin, typed wrapper over the [`Transport`].
+//!
+//! Implements the clientâ†’agent methods from the ACP protocol (protocol
+//! version 1): `initialize`, `session/new`, `session/load`, `session/prompt`,
+//! `session/cancel` and `session/delete`. The fs/terminal handlers (Plan 03)
+//! are stubbed as "not implemented" errors.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+
+use super::events::{PromptEvent, parse_update};
+use super::transport::{DEFAULT_TIMEOUT, Transport, TransportError};
+
+/// The `initialize` result, parsed and verified.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InitializeResult {
+    pub protocol_version: u64,
+    pub agent_capabilities: Value,
+    pub agent_info: Value,
+    pub auth_methods: Value,
+}
+
+/// Stream of typed events from a `session/prompt` turn.
+///
+/// Event ordering is the order in which the agent emits them (the terminal
+/// [`PromptEvent::StopReason`] or [`PromptEvent::Error`] arrives last, then
+/// the channel closes). Dropping the stream aborts the internal pump task.
+#[derive(Debug)]
+pub struct PromptStream {
+    receiver: mpsc::Receiver<PromptEvent>,
+    pump: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl PromptStream {
+    /// Receives the next event. Returns `None` once the channel closes
+    /// (after the terminal `StopReason` or `Error`).
+    pub async fn next(&mut self) -> Option<PromptEvent> {
+        self.receiver.recv().await
+    }
+}
+
+impl Drop for PromptStream {
+    fn drop(&mut self) {
+        if let Some(pump) = self.pump.take() {
+            pump.abort();
+        }
+    }
+}
+
+/// The async client facade. Cheap to clone (the inner state is shared).
+#[derive(Clone)]
+pub struct AcpClient {
+    inner: Arc<AcpInner>,
+}
+
+struct AcpInner {
+    transport: Transport,
+    shut_down: AtomicBool,
+}
+
+impl AcpClient {
+    /// Creates a facade over the given transport.
+    pub fn new(transport: Transport) -> Self {
+        Self {
+            inner: Arc::new(AcpInner {
+                transport,
+                shut_down: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// The underlying transport (e.g. to register fs/terminal handlers).
+    pub fn transport(&self) -> Transport {
+        self.inner.transport.clone()
+    }
+
+    /// Sends `initialize`, verifies the agent's response and returns the
+    /// negotiated capabilities and agent info.
+    pub async fn initialize(&self) -> Result<InitializeResult, TransportError> {
+        let params = json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": { "readTextFile": true, "writeTextFile": true },
+                "terminal": true,
+            },
+            "clientInfo": {
+                "name": "snail",
+                "title": "Snail",
+            },
+        });
+
+        let result = self
+            .inner
+            .transport
+            .send_request_and_wait("initialize", &params, DEFAULT_TIMEOUT)
+            .await?;
+
+        let protocol_version = result
+            .get("protocolVersion")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                TransportError::Protocol("initialize response is missing protocolVersion".into())
+            })?;
+        if protocol_version != 1 {
+            return Err(TransportError::Protocol(format!(
+                "unsupported protocol version {protocol_version} (client speaks 1)"
+            )));
+        }
+        let agent_info = result.get("agentInfo").cloned().ok_or_else(|| {
+            TransportError::Protocol("initialize response is missing agentInfo".into())
+        })?;
+        let agent_capabilities = result
+            .get("agentCapabilities")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let auth_methods = result
+            .get("authMethods")
+            .cloned()
+            .unwrap_or(Value::Array(vec![]));
+
+        Ok(InitializeResult {
+            protocol_version,
+            agent_capabilities,
+            agent_info,
+            auth_methods,
+        })
+    }
+
+    /// Sends `session/new` for the given working directory.
+    pub async fn new_session(&self, cwd: &str) -> Result<String, TransportError> {
+        let params = json!({"cwd": cwd});
+        let result = self
+            .inner
+            .transport
+            .send_request_and_wait("session/new", &params, DEFAULT_TIMEOUT)
+            .await?;
+        result_session_id(&result)
+    }
+
+    /// Sends `session/load` for an existing session (optionally with a cwd).
+    ///
+    /// Replayed notifications arrive as ordinary `session/update` notifications.
+    pub async fn load_session(
+        &self,
+        session_id: &str,
+        cwd: Option<&str>,
+    ) -> Result<String, TransportError> {
+        let mut params = json!({"sessionId": session_id});
+        if let Some(cwd) = cwd {
+            params["cwd"] = json!(cwd);
+        }
+        let result = self
+            .inner
+            .transport
+            .send_request_and_wait("session/load", &params, DEFAULT_TIMEOUT)
+            .await?;
+        result_session_id(&result)
+    }
+
+    /// Sends `session/prompt` and returns a stream of typed events.
+    ///
+    /// Updates are subscribed to before the request is sent, so no chunk is
+    /// lost. The terminal event is [`PromptEvent::StopReason`] or
+    /// [`PromptEvent::Error`] (timeout, transport failure, malformed response);
+    /// the channel then closes.
+    pub async fn prompt(
+        &self,
+        session_id: &str,
+        text: &str,
+    ) -> Result<PromptStream, TransportError> {
+        let params = json!({"sessionId": session_id, "prompt": text});
+        // Subscribe BEFORE sending so no update is lost.
+        let updates = self.inner.transport.updates();
+        let pending = self
+            .inner
+            .transport
+            .prepare_request("session/prompt", &params)
+            .await?;
+        let (tx, rx) = mpsc::channel(256);
+        let session_id = session_id.to_string();
+
+        let pump = tokio::spawn(async move {
+            let mut pending = Box::pin(tokio::time::timeout(DEFAULT_TIMEOUT, pending));
+            let mut updates = updates;
+            loop {
+                tokio::select! {
+                    notif = updates.recv() => {
+                        match notif {
+                            Ok(notif) => {
+                                if let Some(event) = parse_update(&notif, &session_id) {
+                                    if tx.send(event).await.is_err() {
+                                        return; // receiver dropped (stream aborted)
+                                    }
+                                }
+                            }
+                            // Lagged: some updates were dropped because the caller is
+                            // slow; carry on (they are skipped, not lost silently).
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            // Transport closed: fall through to finalize via the
+                            // pending future (it will resolve with `Closed`).
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    result = &mut pending => {
+                        let event = match result {
+                            Err(_) => PromptEvent::Error { message: "session/prompt timed out".to_string() },
+                            Ok(Err(_recv)) => PromptEvent::Error { message: "transport closed".to_string() },
+                            Ok(Ok(Ok(response))) => parse_stop_reason(&response),
+                            Ok(Ok(Err(err))) => PromptEvent::Error { message: err.to_string() },
+                        };
+                        let _ = tx.send(event).await;
+                        return;
+                    }
+                }
+            }
+        });
+
+        Ok(PromptStream {
+            receiver: rx,
+            pump: Some(pump),
+        })
+    }
+
+    /// Sends `session/cancel` (fire-and-forget notification â€” no response).
+    pub async fn cancel_session(&self, session_id: &str) -> Result<(), TransportError> {
+        self.inner
+            .transport
+            .send_notification("session/cancel", &json!({"sessionId": session_id}))
+            .await
+    }
+
+    /// Sends `session/delete` and best-effort awaits the response (short
+    /// timeout, errors swallowed â€” the session is gone server-side whether or
+    /// not this call sees the result).
+    pub async fn delete_session(&self, session_id: &str) -> Result<(), TransportError> {
+        let result = self
+            .inner
+            .transport
+            .send_request_and_wait(
+                "session/delete",
+                &json!({"sessionId": session_id}),
+                Duration::from_secs(10),
+            )
+            .await;
+        // Best-effort: swallow protocol errors and timeouts. The spec only
+        // guarantees that deleting an unknown/already-deleted session succeeds.
+        let _ = result;
+        Ok(())
+    }
+
+    /// Aborts the dispatcher and closes the transport. Safe to call more than
+    /// once. The agent subprocess is NOT killed here â€” use the launcher's
+    /// shutdown for that.
+    pub async fn shutdown(&self) {
+        self.inner.shut_down.store(true, Ordering::SeqCst);
+        self.inner.transport.shutdown().await;
+    }
+
+    /// Returns true after `shutdown()` has been called.
+    pub fn is_shut_down(&self) -> bool {
+        self.inner.shut_down.load(Ordering::SeqCst)
+    }
+}
+
+/// Parses a `{sessionId: ...}` response, returning the id.
+fn result_session_id(result: &Value) -> Result<String, TransportError> {
+    result
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| TransportError::Protocol("response is missing sessionId".into()))
+}
+
+/// Maps a `session/prompt` response to a terminal event.
+fn parse_stop_reason(response: &Value) -> PromptEvent {
+    match response.get("stopReason").and_then(|s| s.as_str()) {
+        Some(reason) => PromptEvent::StopReason {
+            stop_reason: reason.to_string(),
+        },
+        None => PromptEvent::Error {
+            message: "malformed prompt response: missing stopReason".to_string(),
+        },
+    }
+}
