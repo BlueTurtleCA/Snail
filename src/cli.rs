@@ -1,8 +1,11 @@
 //! CLI definition for the `snail` binary (clap, derive API).
 //!
-//! Plan 01 defines the four top-level subcommands; Plan 02 wires up `acp ping`.
-//! The remaining subcommands (`ui`, `run`, `queue`) remain unimplemented
-//! placeholders until their plans land.
+//! Plan 01 defined the four subcommands; Plan 02 wired up `acp ping`;
+//! Plan 04 adds the interactive TUI entry point (bare `snail`), headless
+//! `--print` / `--json` modes, and the global `--workspace` / `--server-command`
+//! flags. `run` and `queue` remain unimplemented placeholders until Plan 05.
+
+use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
@@ -10,6 +13,25 @@ use clap::{Args, Parser, Subcommand};
 #[derive(Debug, Parser)]
 #[command(name = "snail", version, about, long_about = None)]
 pub struct Cli {
+    /// Print the agent's streamed text to stdout and exit (one-shot headless mode).
+    #[arg(long, value_name = "PROMPT")]
+    pub print: Option<String>,
+
+    /// Emit one typed NDJSON event per session/update notification, then a
+    /// final stop line, and exit (one-shot headless mode).
+    #[arg(long, value_name = "PROMPT", conflicts_with = "print")]
+    pub json: Option<String>,
+
+    /// Workspace root for the session (default: current directory).
+    #[arg(long, value_name = "PATH")]
+    pub workspace: Option<PathBuf>,
+
+    /// Command line of the ACP server, e.g.
+    /// `"terrapin --server http://localhost:8080"`.
+    /// Falls back to $SNAIL_ACP_SERVER_COMMAND and `~/.snail/config.toml`.
+    #[arg(long, value_name = "COMMAND")]
+    pub server_command: Option<String>,
+
     /// The subcommand to run.
     #[command(subcommand)]
     pub command: Option<Command>,

@@ -3,11 +3,11 @@
 Snail is an ACP client written in Rust — BYOA like Terrapin, but to the terminal.
 
 It speaks ACP (Agent Client Protocol) over stdio. The project is being built out
-in stages (see `Plans/`): Plan 01 is the scaffold and packaging baseline; Plan 02 is the ACP transport (client facade, launcher, `snail acp ping`); Plan 03 is the client-side fs and terminal handlers (workspace-confined).
+in stages (see `Plans/`): Plan 01 is the scaffold and packaging baseline; Plan 02 is the ACP transport (client facade, launcher, `snail acp ping`); Plan 03 is the client-side fs and terminal handlers (workspace-confined); Plan 04 is the interactive TUI (`snail`) with headless `--print` / `--json` modes.
 
 ## Status
 
-Plan 03 implements the ACP transport and the fs/terminal handlers in `src/acp/`: the stdio client (`initialize`, sessions, prompt streams, cancellation), `snail acp ping` as a development tool, and the server-initiated `fs/read_text_file` / `fs/write_text_file` / `terminal/create` / `terminal/output` / `terminal/wait_for_exit` / `terminal/kill` / `terminal/release` requests. File and process access is mediated by the client, confined to the session's workspace root. See `Plans/03-client-tools.md` for the design and `AGENTS.md` for development commands.
+Plan 04 adds the interactive terminal UI (`src/ui/`) and the headless one-shot modes (`--print`, `--json`); Plan 03 implements the ACP transport and the fs/terminal handlers in `src/acp/`: the stdio client (`initialize`, sessions, prompt streams, cancellation), `snail acp ping` as a development tool, and the server-initiated `fs/read_text_file` / `fs/write_text_file` / `terminal/create` / `terminal/output` / `terminal/wait_for_exit` / `terminal/kill` / `terminal/release` requests. File and process access is mediated by the client, confined to the session's workspace root. See `Plans/03-client-tools.md` for the design and `AGENTS.md` for development commands.
 
 ## Install
 
@@ -32,6 +32,50 @@ cargo doc --no-deps        # build docs
 ```
 
 See `AGENTS.md` for the exact commands CI runs.
+
+## Interactive and headless modes
+
+`snail` opens an interactive terminal UI (ratatui) on a TTY. When stdout is
+not a TTY it falls back to `--print` and reads the prompt from stdin. `snail ui`
+forces the TUI and errors out on non-TTY stdout.
+
+```sh
+snail                                  # TUI on a TTY; stdin -> --print otherwise
+snail --print "fix the failing test"   # one-shot: stream the answer to stdout
+snail --json  "fix the failing test"   # one-shot: one NDJSON event per update
+snail ui                               # explicit TUI (errors if stdout is not a TTY)
+```
+
+- `--print` streams the assistant text to stdout. Exit 0 on `end_turn`, 1 on
+  cancelled/error, 2 on setup errors.
+- `--json` emits one NDJSON object per session update (message chunks, tool
+  calls, usage) followed by a final `{"type":"stop","stopReason":...}` line.
+- In the TUI: Enter submits, Shift+Enter inserts a newline, Esc/Ctrl+C cancels
+  the turn (or quits when idle), Tab toggles thoughts, PageUp/PageDown scroll,
+  and `/help` / `/status` / `/quit` / `/new` / `/resume <id>` manage the session.
+
+Configuration lives in `~/.snail/config.toml` (or the file named by
+`SNAIL_CONFIG`). Precedence: CLI flags > env vars > config file > defaults.
+
+```toml
+[server]
+command = "terrapin"
+args = ["--server", "http://localhost:8080"]
+
+[session]
+workspace = "/path/to/project"   # default: the current directory
+
+[ui]
+echo_thoughts = true
+tool_timeline_limit = 20
+
+[jobs]
+concurrency = 1                   # placeholder; the job queue lands in Plan 05
+```
+
+Env vars: `SNAIL_ACP_SERVER_COMMAND` (server command line; the same value
+the top-level `--server-command` flag overrides), `SNAIL_WORKSPACE`
+(workspace), and `SNAIL_CONFIG` (config file path override, used by tests).
 
 ## ACP dev tooling
 

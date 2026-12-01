@@ -10,16 +10,19 @@ categories = ["command-line-utilities"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-# Declared for later plans (Plan 02+); not imported yet (see Plan 01).
+# Declared for later plans; all are imported now (Plan 03+).
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ratatui = "0.29.0"
+crossterm = "0.28"
+toml = "1.2.3"
 
 [lints.rust]
 unsafe_code = "forbid"
 
 [lints.cargo]
-# tokio/serde/serde_json are declared but not yet imported (Plan 01).
+# Declared but intentionally tolerated (see Plan 01).
 unused_dependencies = "allow"
 
 [lints.clippy]

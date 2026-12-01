@@ -144,7 +144,17 @@ pub enum ShutdownOutcome {
 
 /// Spawns the server command and returns the child plus the stderr forwarder.
 pub async fn spawn(command_line: &str) -> Result<SpawnedServer, LaunchError> {
-    let mut tokens = split_command(command_line)?;
+    let tokens = split_command(command_line)?;
+    spawn_argv(tokens).await
+}
+
+/// Spawns an agent from an explicit argv vector (used by the config-file
+/// `[server]` path, which carries no quoting/shell semantics).
+pub async fn spawn_argv(tokens: Vec<String>) -> Result<SpawnedServer, LaunchError> {
+    if tokens.is_empty() {
+        return Err(LaunchError::InvalidCommand("command line is empty".into()));
+    }
+    let mut tokens = tokens;
     let program = tokens.remove(0);
     let args: Vec<String> = tokens;
 

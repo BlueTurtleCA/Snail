@@ -1,0 +1,24 @@
+//! The interactive terminal UI (Plan 04).
+//!
+//! The modules are deliberately split so the state machines are pure and
+//! unit-testable:
+//! - [`viewport`]: the scrollable message list (pure).
+//! - [`header`]: the header line (pure rendering).
+//! - [`input`]: the multiline input buffer (pure).
+//! - [`timeline`]: the tool-call timeline (pure).
+//! - [`app`]: the state machine tying it all together (pure).
+//! - [`render`]: ratatui widgets (rendering only).
+//! - [`tui`]: the crossterm event loop driving the app (I/O).
+
+pub mod app;
+pub mod header;
+pub mod input;
+pub mod render;
+pub mod timeline;
+pub mod tui;
+pub mod viewport;
+
+pub use app::{App, SlashAction, SlashCommand};
+pub use input::InputArea;
+pub use timeline::{Timeline, ToolEntry, ToolStatus};
+pub use viewport::{Line, Viewport};

@@ -12,4 +12,4 @@ pub mod terminal;
 
 mod registry;
 
-pub use registry::SessionTable;
+pub use registry::{SessionTable, normalize_absolute};

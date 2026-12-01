@@ -16,13 +16,15 @@ pub enum PromptEvent {
     MessageChunk { text: String },
     /// An `agent_thought_chunk` notification.
     ThoughtChunk { text: String },
-    /// A `tool_call` notification.
+    /// A `tool_call` notification. Carries the embedded `terminalId` when the
+    /// call embeds a terminal (`content: [{type: "terminal", terminalId}]`).
     ToolCall {
         tool_call_id: String,
         name: Option<String>,
         title: Option<String>,
         kind: Option<String>,
         status: String,
+        terminal_id: Option<String>,
         /// The raw update payload (unchanged) for forward-compat.
         raw: Value,
     },
@@ -38,8 +40,13 @@ pub enum PromptEvent {
     Plan { raw: Value },
     /// A `compaction_update` notification.
     CompactionUpdate { raw: Value },
-    /// A `usage_update` notification.
-    UsageUpdate { raw: Value },
+    /// A `usage_update` notification (`used` / `size` in tokens).
+    UsageUpdate {
+        used: Option<u64>,
+        size: Option<u64>,
+        /// The raw update payload (unchanged) for forward-compat.
+        raw: Value,
+    },
     /// Any notification we do not have a typed variant for (including
     /// non-`session/update` notifications). Preserves the raw payload.
     Raw { method: String, params: Value },
@@ -114,6 +121,7 @@ pub(crate) fn parse_update(notif: &Value, session_id: &str) -> Option<PromptEven
                 .and_then(|s| s.as_str())
                 .unwrap_or("in_progress")
                 .to_string(),
+            terminal_id: terminal_id_from_content(update),
             raw,
         }),
         "tool_call_update" => Some(PromptEvent::ToolCallUpdate {
@@ -135,12 +143,31 @@ pub(crate) fn parse_update(notif: &Value, session_id: &str) -> Option<PromptEven
         }),
         "plan" => Some(PromptEvent::Plan { raw }),
         "compaction_update" => Some(PromptEvent::CompactionUpdate { raw }),
-        "usage_update" => Some(PromptEvent::UsageUpdate { raw }),
+        "usage_update" => Some(PromptEvent::UsageUpdate {
+            used: update.get("used").and_then(|v| v.as_u64()),
+            size: update.get("size").and_then(|v| v.as_u64()),
+            raw,
+        }),
         _ => Some(PromptEvent::Raw {
             method: "session/update".to_string(),
             params: notif.clone(),
         }),
     }
+}
+
+/// Extracts a terminal id from the tool_call content blocks
+/// (`content: [{type: "terminal", terminalId: ...}]`).
+fn terminal_id_from_content(update: &Value) -> Option<String> {
+    let content = update.get("content")?;
+    let blocks = content.as_array()?;
+    for block in blocks {
+        if block.get("type").and_then(|t| t.as_str()) == Some("terminal") {
+            if let Some(id) = block.get("terminalId").and_then(|s| s.as_str()) {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Extracts the text from a `{type: "text", text: ...}` content block.

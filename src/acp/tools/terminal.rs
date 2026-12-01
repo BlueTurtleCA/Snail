@@ -90,6 +90,23 @@ impl TerminalEntry {
         self.exit.lock().expect("exit lock").clone()
     }
 
+    /// The buffered output so far (lossy UTF-8) and the sticky truncated flag.
+    /// Used by the TUI to render the pinned terminal pane.
+    pub fn output_snapshot(&self) -> (String, bool) {
+        let (bytes, truncated) = self.buffer.snapshot();
+        (String::from_utf8_lossy(&bytes).into_owned(), truncated)
+    }
+
+    /// The exit status, if the child has exited.
+    pub fn exit_status(&self) -> Option<ExitInfo> {
+        self.snapshot_exit()
+    }
+
+    /// The child pid, if known.
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
     fn fire_kill(&self) {
         // Take the sender out (one-shot) and fire it; the capture task turns
         // the instruction into an actual kill.
