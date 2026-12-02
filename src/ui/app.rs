@@ -11,7 +11,7 @@ use crate::acp::PromptEvent;
 use super::header::HeaderInfo;
 use super::input::InputArea;
 use super::timeline::Timeline;
-use super::viewport::{Line, Viewport};
+use super::viewport::{Line, StreamKind, Viewport};
 
 /// What a slash command maps to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +103,9 @@ pub struct App {
     /// The rendered viewport width (set by the renderer each frame; used to
     /// compute display lines when pushing content).
     display_width: usize,
+    /// The kind of line currently open for appending streamed chunks. Sealed
+    /// at the start of every turn so chunks never merge into a stale line.
+    stream_open: Option<StreamKind>,
 }
 
 impl App {
@@ -124,6 +127,7 @@ impl App {
             status: "ready".to_string(),
             last_stop_reason: None,
             display_width: 80,
+            stream_open: None,
         }
     }
 
@@ -159,6 +163,7 @@ impl App {
         self.last_stop_reason = None;
         self.turning = false;
         self.status = "ready".to_string();
+        self.stream_open = None;
     }
 
     /// The header info for rendering.
@@ -248,13 +253,11 @@ impl App {
             // same message mirrored, so they are consumed, not displayed.
             PromptEvent::UserMessageChunk { .. } => {}
             PromptEvent::MessageChunk { text } => {
-                if !text.trim().is_empty() {
-                    self.push_line(Line::Assistant { text: text.clone() });
-                }
+                self.append_stream_chunk(StreamKind::Assistant, text);
             }
             PromptEvent::ThoughtChunk { text } => {
-                if self.thoughts_visible && !text.trim().is_empty() {
-                    self.push_line(Line::Thought { text: text.clone() });
+                if self.thoughts_visible {
+                    self.append_stream_chunk(StreamKind::Thought, text);
                 }
             }
             PromptEvent::ToolCall {
@@ -330,8 +333,37 @@ impl App {
     /// Clears the turn state (used when a new turn starts or is cancelled).
     pub fn begin_turn(&mut self) {
         self.turning = true;
+        self.stream_open = None;
         self.status = "working...".to_string();
         self.error = None;
+    }
+
+    /// Appends a streamed chunk to the current line of the matching kind,
+    /// starting a new line when no such line is open (turn start, or the
+    /// previous line is a different kind). Whitespace-only chunks append to
+    /// the open line as-is (they carry meaningful spacing); a whitespace-only
+    /// chunk with no line open adds nothing.
+    fn append_stream_chunk(&mut self, kind: StreamKind, text: &str) {
+        if self.stream_open == Some(kind)
+            && self
+                .viewport
+                .append_text_to_last(kind, text, self.display_width)
+        {
+            return;
+        }
+        if text.trim().is_empty() {
+            return;
+        }
+        let line = match kind {
+            StreamKind::Assistant => Line::Assistant {
+                text: text.to_string(),
+            },
+            StreamKind::Thought => Line::Thought {
+                text: text.to_string(),
+            },
+        };
+        self.viewport.push(line, self.display_width);
+        self.stream_open = Some(kind);
     }
 
     /// Records a cancelled turn.
@@ -512,6 +544,58 @@ mod tests {
         app.note_user_message("hello world");
         assert_eq!(app.viewport.lines().len(), 1);
         assert_eq!(app.viewport.lines()[0].text(), "hello world");
+    }
+
+    #[test]
+    fn assistant_chunks_accumulate_on_one_line() {
+        let mut app = app();
+        app.handle_event(&PromptEvent::MessageChunk {
+            text: "hello".into(),
+        });
+        app.handle_event(&PromptEvent::MessageChunk { text: " ".into() });
+        app.handle_event(&PromptEvent::MessageChunk {
+            text: "world".into(),
+        });
+        assert_eq!(app.viewport.lines().len(), 1);
+        assert_eq!(app.viewport.lines()[0].text(), "hello world");
+    }
+
+    #[test]
+    fn chunks_start_a_new_line_when_a_turn_begins() {
+        let mut app = app();
+        app.begin_turn();
+        app.handle_event(&PromptEvent::MessageChunk {
+            text: "first".into(),
+        });
+        assert_eq!(app.viewport.lines().len(), 1);
+        app.begin_turn();
+        app.handle_event(&PromptEvent::MessageChunk {
+            text: "second".into(),
+        });
+        assert_eq!(app.viewport.lines().len(), 2);
+        assert_eq!(app.viewport.lines()[0].text(), "first");
+        assert_eq!(app.viewport.lines()[1].text(), "second");
+    }
+
+    #[test]
+    fn thought_and_assistant_chunks_stay_separate() {
+        let mut app = app();
+        app.begin_turn();
+        app.handle_event(&PromptEvent::ThoughtChunk {
+            text: "thinking ".into(),
+        });
+        app.handle_event(&PromptEvent::MessageChunk {
+            text: "reply".into(),
+        });
+        let texts: Vec<&str> = app.viewport.lines().iter().map(|l| l.text()).collect();
+        assert_eq!(texts, vec!["thinking ", "reply"]);
+    }
+
+    #[test]
+    fn leading_whitespace_chunk_adds_no_line() {
+        let mut app = app();
+        app.handle_event(&PromptEvent::MessageChunk { text: "  ".into() });
+        assert!(app.viewport.is_empty());
     }
 
     #[test]

@@ -58,7 +58,8 @@ pub struct TerminalView {
 const TIMELINE_ROWS: usize = 4;
 /// Number of terminal-pane rows shown.
 const TERMINAL_ROWS: usize = 6;
-/// Max input rows (grows with content, capped).
+/// Min and max input rows (grows with content, capped).
+const INPUT_MIN_ROWS: usize = 2;
 const INPUT_MAX_ROWS: usize = 5;
 
 /// Renders the whole TUI into `frame`.
@@ -95,7 +96,11 @@ pub fn render(frame: &mut Frame, app: &App, terminal_view: Option<&TerminalView>
 }
 
 fn input_rows(app: &App) -> usize {
-    app.input.lines().len().clamp(1, INPUT_MAX_ROWS) + 2
+    app.input
+        .lines()
+        .len()
+        .clamp(INPUT_MIN_ROWS, INPUT_MAX_ROWS)
+        + 2
 }
 
 /// Renders the header bar.

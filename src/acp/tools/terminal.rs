@@ -705,6 +705,10 @@ fn scalar_string(v: &Value) -> Option<String> {
 /// Windows so grandchildren die too. Errors are ignored — the caller either
 /// waited briefly or is only best-effort.
 async fn kill_child(child: &mut Child, pid: Option<u32>) {
+    // `pid` is only used on Windows (taskkill); POSIX kills via `Child::kill()`.
+    #[cfg(not(windows))]
+    let _ = pid;
+
     #[cfg(unix)]
     {
         let _ = child.kill().await;

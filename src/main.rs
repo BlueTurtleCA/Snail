@@ -13,6 +13,7 @@ use snail::cli::{AcpSubcommand, Cli, Command, PingArgs};
 use snail::config::{CliFlags, Config, ServerSpec};
 use snail::headless;
 use snail::ui::App;
+use snail::ui::animation;
 use snail::ui::tui::run_tui;
 
 #[tokio::main]
@@ -163,18 +164,14 @@ async fn run_ui(cli: &Cli) -> i32 {
         return 2;
     }
 
-    let (server, client) = match spawn_with_client(&config).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return 2;
-        }
-    };
-
-    let Some(info) = initialize_ui(&client).await else {
-        let _ = server.shutdown().await;
-        return 2;
-    };
+    let (server, client, info) =
+        match animation::run_animated_startup(&config, run_startup(&config)).await {
+            Ok(triple) => triple,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return 2;
+            }
+        };
 
     let agent_info = info.agent_info;
     let agent_name = agent_info
@@ -211,15 +208,24 @@ async fn run_ui(cli: &Cli) -> i32 {
     }
 }
 
-/// Initializes the client and returns the full `InitializeResult`.
-async fn initialize_ui(client: &AcpClient) -> Option<snail::acp::InitializeResult> {
-    match client.initialize().await {
-        Ok(info) => Some(info),
+/// The startup work: spawn the agent and send `initialize`. On initialize
+/// failure the spawned agent is shut down before returning.
+async fn run_startup(
+    config: &Config,
+) -> Result<(acp::SpawnedServer, AcpClient, snail::acp::InitializeResult), String> {
+    let (server, client) = spawn_with_client(config).await?;
+    match initialize_ui(&client).await {
+        Ok(info) => Ok((server, client, info)),
         Err(err) => {
-            eprintln!("error: initialize failed: {err}");
-            None
+            let _ = server.shutdown().await;
+            Err(format!("initialize failed: {err}"))
         }
     }
+}
+
+/// Initializes the client and returns the full `InitializeResult`.
+async fn initialize_ui(client: &AcpClient) -> Result<snail::acp::InitializeResult, String> {
+    client.initialize().await.map_err(|e| e.to_string())
 }
 
 /// One-shot headless mode (--print / --json). Exits 0 on end_turn, 1 on

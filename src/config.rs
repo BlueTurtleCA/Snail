@@ -22,6 +22,8 @@
 //! [ui]
 //! echo_thoughts = true
 //! tool_timeline_limit = 20
+//! startup_animation = true
+//! startup_animation_ms = 2000
 //!
 //! [jobs]
 //! concurrency = 1
@@ -44,6 +46,10 @@ pub const CONFIG_PATH_ENV: &str = "SNAIL_CONFIG";
 
 /// Default tool-timeline length in the TUI.
 pub const DEFAULT_TIMELINE_LIMIT: usize = 20;
+/// Default startup-animation length in milliseconds. The animation starts at
+/// launch and ends as soon as the agent has booted (or this window elapses,
+/// whichever comes first).
+pub const DEFAULT_STARTUP_ANIMATION_MS: u64 = 2000;
 /// Default job concurrency (placeholder; Plan 05 owns the queue).
 pub const DEFAULT_JOBS_CONCURRENCY: usize = 1;
 
@@ -102,6 +108,12 @@ pub struct Config {
     pub echo_thoughts: bool,
     /// Maximum number of tool-timeline entries kept in the TUI.
     pub tool_timeline_limit: usize,
+    /// Whether the startup animation (snail slinking across the screen) plays
+    /// on launch.
+    pub startup_animation: bool,
+    /// Total startup-animation length in milliseconds. The animation cuts off
+    /// early once startup work completes.
+    pub startup_animation_ms: u64,
     /// (Plan 05 placeholder) intended job concurrency.
     pub jobs_concurrency: usize,
 }
@@ -134,6 +146,8 @@ pub struct SessionSection {
 pub struct UiSection {
     pub echo_thoughts: Option<bool>,
     pub tool_timeline_limit: Option<usize>,
+    pub startup_animation: Option<bool>,
+    pub startup_animation_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -184,6 +198,11 @@ impl Config {
                 .ui
                 .tool_timeline_limit
                 .unwrap_or(DEFAULT_TIMELINE_LIMIT),
+            startup_animation: file.ui.startup_animation.unwrap_or(true),
+            startup_animation_ms: file
+                .ui
+                .startup_animation_ms
+                .unwrap_or(DEFAULT_STARTUP_ANIMATION_MS),
             jobs_concurrency: file.jobs.concurrency.unwrap_or(DEFAULT_JOBS_CONCURRENCY),
         })
     }

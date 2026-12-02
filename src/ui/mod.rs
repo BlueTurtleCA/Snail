@@ -9,8 +9,12 @@
 //! - [`app`]: the state machine tying it all together (pure).
 //! - [`render`]: ratatui widgets (rendering only).
 //! - [`tui`]: the crossterm event loop driving the app (I/O).
+//! - [`animation`]: the startup animation (pure math + draw; the orchestrator
+//!   in `main` runs it concurrently with the spawn/initialize work).
 
+pub mod animation;
 pub mod app;
+pub(crate) mod guard;
 pub mod header;
 pub mod input;
 pub mod render;

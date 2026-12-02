@@ -7,13 +7,7 @@
 use std::io;
 use std::time::Duration;
 
-use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers,
-};
-use crossterm::execute;
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::prelude::CrosstermBackend;
 
@@ -21,6 +15,7 @@ use crate::acp::{AcpClient, PromptEvent, PromptStream};
 use crate::config::Config;
 
 use super::app::{App, SlashAction, parse_slash};
+use super::guard::TerminalGuard;
 use super::render::{self, TerminalView};
 use super::viewport::Line;
 
@@ -115,27 +110,6 @@ impl From<crate::acp::TransportError> for TuiError {
     }
 }
 
-/// Terminal guard: enters raw mode + alternate screen on construction,
-/// leaves them on drop.
-struct TerminalGuard;
-
-impl TerminalGuard {
-    fn enter() -> io::Result<Self> {
-        enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen)?;
-        execute!(io::stdout(), EnableMouseCapture)?;
-        Ok(Self)
-    }
-}
-
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
-        let _ = execute!(io::stdout(), DisableMouseCapture);
-    }
-}
-
 /// Builds the pinned terminal view (last lines of output + exit status).
 fn build_terminal_view(client: &AcpClient, app: &App) -> Option<TerminalView> {
     let entry = app.timeline.pinned_terminal()?;
@@ -220,7 +194,8 @@ async fn handle_key(
         KeyCode::PageUp => app.viewport.scroll_up(8),
         KeyCode::PageDown => app.viewport.scroll_down(8),
         KeyCode::Tab => app.toggle_thoughts(),
-        KeyCode::Char(c) if key.modifiers.is_empty() => {
+        KeyCode::Char(c) if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT => {
+            // Shift is allowed so capital letters type; Ctrl/Super/Alt combos no-op.
             app.input.insert_char(c);
         }
         _ => {}

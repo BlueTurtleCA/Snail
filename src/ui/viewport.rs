@@ -27,6 +27,24 @@ impl Line {
     }
 }
 
+/// The streaming kind of a plain-text line: assistant messages vs agent
+/// thoughts. Streamed chunks accumulate on the line of the matching kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamKind {
+    Assistant,
+    Thought,
+}
+
+impl StreamKind {
+    fn matches(self, line: &Line) -> bool {
+        matches!(
+            (self, line),
+            (StreamKind::Assistant, Line::Assistant { .. })
+                | (StreamKind::Thought, Line::Thought { .. })
+        )
+    }
+}
+
 /// The scrollable, bounded message viewport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Viewport {
@@ -142,6 +160,31 @@ impl Viewport {
     /// The last line's text, if any.
     pub fn last_text(&self) -> Option<&str> {
         self.lines.last().map(|l| l.text())
+    }
+
+    /// Appends `text` to the last line if it is of the given streaming kind
+    /// (i.e. streamed chunks accumulate into one line). Reading-position
+    /// preservation mirrors [`Viewport::push`]. Returns `false` when the last
+    /// line is not of the matching kind (or there is none) — the caller
+    /// should then push a new line instead.
+    pub fn append_text_to_last(&mut self, kind: StreamKind, text: &str, width: usize) -> bool {
+        if !matches!(self.lines.last(), Some(line) if kind.matches(line)) {
+            return false;
+        }
+        let old_total = self.display_line_count(width);
+        if let Some(line) = self.lines.last_mut() {
+            match line {
+                Line::Assistant { text: t } | Line::Thought { text: t } => t.push_str(text),
+                _ => unreachable!("guarded by kind match"),
+            }
+        }
+        if !self.is_pinned() {
+            let new_total = self.display_line_count(width);
+            if new_total > old_total {
+                self.scroll += new_total - old_total;
+            }
+        }
+        true
     }
 }
 
@@ -269,6 +312,42 @@ mod tests {
             80,
         );
         assert!(vp.lines().is_empty());
+    }
+
+    #[test]
+    fn append_to_last_appends_onto_matching_kind_line() {
+        let mut vp = Viewport::new(10);
+        vp.push(
+            Line::Assistant {
+                text: "hello".to_string(),
+            },
+            80,
+        );
+        assert!(vp.append_text_to_last(StreamKind::Assistant, " world", 80));
+        assert_eq!(vp.lines().len(), 1);
+        assert_eq!(vp.lines()[0].text(), "hello world");
+    }
+
+    #[test]
+    fn append_to_last_refuses_mismatched_kind() {
+        let mut vp = Viewport::new(10);
+        vp.push(
+            Line::Thought {
+                text: "hmm".to_string(),
+            },
+            80,
+        );
+        // Assistant chunk must not be appended to a Thought line.
+        assert!(!vp.append_text_to_last(StreamKind::Assistant, " text", 80));
+        // Thought chunk is fine.
+        assert!(vp.append_text_to_last(StreamKind::Thought, " hmm", 80));
+        assert_eq!(vp.lines()[0].text(), "hmm hmm");
+    }
+
+    #[test]
+    fn append_to_last_refuses_empty_viewport() {
+        let mut vp = Viewport::new(10);
+        assert!(!vp.append_text_to_last(StreamKind::Assistant, "text", 80));
     }
 
     #[test]

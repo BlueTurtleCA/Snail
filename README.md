@@ -68,6 +68,8 @@ workspace = "/path/to/project"   # default: the current directory
 [ui]
 echo_thoughts = true
 tool_timeline_limit = 20
+startup_animation = true          # the snail slinking across the screen on launch
+startup_animation_ms = 2000       # total animation length (the startup work runs during it)
 
 [jobs]
 concurrency = 1                   # placeholder; the job queue lands in Plan 05
