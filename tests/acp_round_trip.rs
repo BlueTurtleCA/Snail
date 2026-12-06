@@ -9,7 +9,7 @@ use snail::acp::{AcpClient, PromptEvent, Transport};
 
 mod fixtures;
 use fixtures::{
-    Behavior, FakeAgent, RecordedReply, ScriptStep, install_handlers, spawn_fake, temp_dir,
+    Behavior, FakeAgent, RecordedReply, Replay, ScriptStep, install_handlers, spawn_fake, temp_dir,
     wait_for_replies,
 };
 
@@ -100,6 +100,7 @@ async fn prompt_cancelled_on_cancel_notification() {
         wait_for_cancel: true,
         cancel_window: Some(Duration::from_secs(2)),
         script: Vec::new(),
+        replay: None,
     })
     .await;
     let FakeAgent {
@@ -171,11 +172,92 @@ async fn load_session_returns_the_echoed_id() {
     let transport = Transport::new(client_stdin, client_stdout);
     let client = AcpClient::new(transport);
 
-    let sid = client
+    let (sid, replay) = client
         .load_session("sess-loaded", Some("."))
         .await
         .expect("session/load failed");
     assert_eq!(sid, "sess-loaded");
+    // The default fake does not replay anything.
+    assert!(replay.is_empty());
+
+    join.abort();
+}
+
+#[tokio::test]
+async fn load_session_replays_the_stored_history() {
+    // A user message, an agent reply and a finished tool call — the shape a
+    // real agent replays for a `loadSession`-capable session.
+    let replay = Replay {
+        session_id: "sess-loaded".to_string(),
+        notifications: vec![
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sess-loaded",
+                    "update": {
+                        "sessionUpdate": "user_message_chunk",
+                        "content": { "type": "text", "text": "hello" },
+                    },
+                },
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sess-loaded",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "hi there" },
+                    },
+                },
+            }),
+            // A different session's update must be filtered out.
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "other-session",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "wrong session" },
+                    },
+                },
+            }),
+        ],
+    };
+    let fake = spawn_fake(Behavior {
+        replay: Some(replay),
+        ..Default::default()
+    })
+    .await;
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies: _,
+        logged_methods: _,
+    } = fake;
+    let transport = Transport::new(client_stdin, client_stdout);
+    let client = AcpClient::new(transport);
+
+    let (sid, events) = client
+        .load_session("sess-loaded", Some("."))
+        .await
+        .expect("session/load failed");
+    assert_eq!(sid, "sess-loaded");
+    assert_eq!(
+        events,
+        vec![
+            PromptEvent::UserMessageChunk {
+                text: "hello".to_string(),
+            },
+            PromptEvent::MessageChunk {
+                text: "hi there".to_string(),
+            },
+        ],
+        "replay must contain only this session's events, in order"
+    );
 
     join.abort();
 }

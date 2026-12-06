@@ -57,6 +57,10 @@ impl Drop for PromptStream {
     }
 }
 
+/// How long the replay drain waits for the next `session/update` before
+/// considering the history complete (see [`AcpClient::load_session`]).
+const REPLAY_QUIET_PERIOD: Duration = Duration::from_millis(250);
+
 /// The async client facade. Cheap to clone (the inner state is shared).
 #[derive(Clone)]
 pub struct AcpClient {
@@ -67,6 +71,7 @@ struct AcpInner {
     transport: Transport,
     session_table: SessionTable,
     terminal_registry: TerminalRegistry,
+    tool_policy: crate::acp::tools::ToolPolicy,
     shut_down: AtomicBool,
 }
 
@@ -78,6 +83,7 @@ impl AcpClient {
                 transport,
                 session_table: SessionTable::new(),
                 terminal_registry: TerminalRegistry::new(),
+                tool_policy: crate::acp::tools::ToolPolicy::new(),
                 shut_down: AtomicBool::new(false),
             }),
         }
@@ -96,6 +102,12 @@ impl AcpClient {
     /// The live-terminal registry the terminal handlers use.
     pub fn terminal_registry(&self) -> TerminalRegistry {
         self.inner.terminal_registry.clone()
+    }
+
+    /// The shared tool sandbox policy (plan mode). The TUI flips it; the
+    /// fs/terminal handlers enforce it.
+    pub fn tool_policy(&self) -> crate::acp::tools::ToolPolicy {
+        self.inner.tool_policy.clone()
     }
 
     /// Sends `initialize`, verifies the agent's response and returns the
@@ -165,36 +177,62 @@ impl AcpClient {
         Ok(session_id)
     }
 
-    /// Sends `session/load` for an existing session (optionally with a cwd).
+    /// Sends `session/load` for an existing session (optionally with a cwd)
+    /// and returns the session id plus the history the agent replayed.
     ///
-    /// Replayed notifications arrive as ordinary `session/update` notifications.
+    /// Per ACP, an agent that supports `loadSession` replays the stored
+    /// history as ordinary `session/update` notifications around the response.
+    /// This subscribes to updates *before* sending the request (so nothing is
+    /// lost), awaits the response, then drains the updates until the agent goes
+    /// quiet for [`REPLAY_QUIET_PERIOD`]. Events are filtered to the loaded
+    /// session; agents that do not replay simply yield an empty vector.
     pub async fn load_session(
         &self,
         session_id: &str,
         cwd: Option<&str>,
-    ) -> Result<String, TransportError> {
+    ) -> Result<(String, Vec<PromptEvent>), TransportError> {
         let mut params = json!({"sessionId": session_id});
         if let Some(cwd) = cwd {
             params["cwd"] = json!(cwd);
         }
+        // Subscribe BEFORE sending so no replayed update is lost.
+        let mut updates = self.inner.transport.updates();
         let result = self
             .inner
             .transport
             .send_request_and_wait("session/load", &params, DEFAULT_TIMEOUT)
             .await?;
-        let session_id = result_session_id(&result)?;
+        let loaded_id = result_session_id(&result)?;
         if let Some(cwd) = cwd {
-            self.inner.session_table.insert(&session_id, cwd);
+            self.inner.session_table.insert(&loaded_id, cwd);
         }
-        Ok(session_id)
+
+        // Drain the replay: every update for this session until the agent goes
+        // quiet (or the transport closes).
+        let mut replay = Vec::new();
+        loop {
+            match tokio::time::timeout(REPLAY_QUIET_PERIOD, updates.recv()).await {
+                Ok(Ok(notif)) => {
+                    if let Some(event) = parse_update(&notif, session_id) {
+                        replay.push(event);
+                    }
+                }
+                // Lagged: some updates were skipped (slow consumer); carry on.
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                // Quiet (or transport closed): the replay is complete.
+                _ => break,
+            }
+        }
+        Ok((loaded_id, replay))
     }
 
     /// Sends `session/prompt` and returns a stream of typed events.
     ///
     /// Updates are subscribed to before the request is sent, so no chunk is
-    /// lost. The terminal event is [`PromptEvent::StopReason`] or
-    /// [`PromptEvent::Error`] (timeout, transport failure, malformed response);
-    /// the channel then closes.
+    /// lost. The turn has no fixed timeout (it may run for as long as the
+    /// agent needs; cancel with [`AcpClient::cancel_session`]). The terminal
+    /// event is [`PromptEvent::StopReason`] or [`PromptEvent::Error`]
+    /// (transport failure, malformed response); the channel then closes.
     pub async fn prompt(
         &self,
         session_id: &str,
@@ -212,7 +250,11 @@ impl AcpClient {
         let session_id = session_id.to_string();
 
         let pump = tokio::spawn(async move {
-            let mut pending = Box::pin(tokio::time::timeout(DEFAULT_TIMEOUT, pending));
+            // No timeout on `session/prompt`: the agent's turn may run for
+            // many minutes by design. The turn ends via the response, a
+            // `session/cancel`, or the transport closing (server died) — the
+            // latter resolves `pending` with `Closed` and ends the stream.
+            let mut pending = Box::pin(pending);
             let mut updates = updates;
             loop {
                 tokio::select! {
@@ -235,10 +277,9 @@ impl AcpClient {
                     }
                     result = &mut pending => {
                         let event = match result {
-                            Err(_) => PromptEvent::Error { message: "session/prompt timed out".to_string() },
-                            Ok(Err(_recv)) => PromptEvent::Error { message: "transport closed".to_string() },
-                            Ok(Ok(Ok(response))) => parse_stop_reason(&response),
-                            Ok(Ok(Err(err))) => PromptEvent::Error { message: err.to_string() },
+                            Err(_recv) => PromptEvent::Error { message: "transport closed".to_string() },
+                            Ok(Ok(response)) => parse_stop_reason(&response),
+                            Ok(Err(err)) => PromptEvent::Error { message: err.to_string() },
                         };
                         let _ = tx.send(event).await;
                         return;

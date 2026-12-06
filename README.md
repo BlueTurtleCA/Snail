@@ -52,7 +52,7 @@ snail ui                               # explicit TUI (errors if stdout is not a
   calls, usage) followed by a final `{"type":"stop","stopReason":...}` line.
 - In the TUI: Enter submits, Shift+Enter inserts a newline, Esc/Ctrl+C cancels
   the turn (or quits when idle), Tab toggles thoughts, PageUp/PageDown scroll,
-  and `/help` / `/status` / `/quit` / `/new` / `/resume <id>` manage the session.
+  and `/help` / `/status` / `/quit` / `/new` / `/resume [id]` / `/forget <id|all>` manage the session. Sessions are logged in `~/.snail/sessions.toml` (capped at 50 entries / 30 days, pruned on every write); a session becomes resumable once it has a prompt — `/resume` lists the workspace's resumable sessions (the current one is excluded, since resuming it is a no-op) — and resuming replays the agent's stored history into the viewport when the agent supports `loadSession`. `/forget` drops entries from that same list; `/forget all` clears the log for the current workspace.
 
 Configuration lives in `~/.snail/config.toml` (or the file named by
 `SNAIL_CONFIG`). Precedence: CLI flags > env vars > config file > defaults.
@@ -90,8 +90,8 @@ snail acp ping --server-command "terrapin --server http://localhost:8080"
 ```
 
 The server command is read from `--server-command`, falling back to the
-`SNAIL_ACP_SERVER_COMMAND` environment variable. stderr from the server is forwarded line-by-line
-to the user's stderr so the agent's diagnostics stay visible.
+`SNAIL_ACP_SERVER_COMMAND` environment variable. stderr from the server is appended line-by-line to a log file (~/.snail/agent.log) so the
+agent's diagnostics never corrupt the alternate-screen TUI.
 
 ## Smoke test (real Terrapin)
 

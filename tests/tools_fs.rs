@@ -363,3 +363,44 @@ async fn write_missing_content_param_is_an_error() {
         .expect_err("missing content must be an error");
     assert!(err.contains("content"), "unexpected error: {err}");
 }
+
+// ─── plan mode (sandbox policy) ─────────────────────────────────────────────
+
+#[tokio::test]
+async fn plan_mode_blocks_writes_but_allows_reads() {
+    let workspace = temp_dir("plan-mode");
+    std::fs::write(workspace.join("a.txt"), "hello").unwrap();
+    let policy = snail::acp::tools::ToolPolicy::new();
+    policy.set_plan_mode(true);
+    let handlers = fs::handlers_with(table_in(&workspace), policy.clone());
+    let read = find_handler(&handlers, "fs/read_text_file");
+    let write = find_handler(&handlers, "fs/write_text_file");
+
+    // Reads still work.
+    let result = call(&read, json!({"sessionId": "sess", "path": "a.txt"}))
+        .await
+        .expect("reads must stay available in plan mode");
+    assert_eq!(result["content"], "hello");
+
+    // Writes are rejected with a clear plan-mode error...
+    let err = call(
+        &write,
+        json!({"sessionId": "sess", "path": "new.txt", "content": "x"}),
+    )
+    .await
+    .expect_err("writes must be blocked in plan mode");
+    assert!(err.contains("plan mode"), "unexpected error: {err}");
+    assert!(
+        !workspace.join("new.txt").exists(),
+        "no file may be written"
+    );
+
+    // ...and turning plan mode off restores them (shared policy).
+    policy.set_plan_mode(false);
+    call(
+        &write,
+        json!({"sessionId": "sess", "path": "new.txt", "content": "x"}),
+    )
+    .await
+    .expect("writes must work again after plan mode is off");
+}

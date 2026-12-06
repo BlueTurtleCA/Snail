@@ -5,17 +5,24 @@
 //! [`super::render`].
 
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 use ratatui::Terminal;
 use ratatui::prelude::CrosstermBackend;
+use tokio::task::JoinHandle;
 
 use crate::acp::{AcpClient, PromptEvent, PromptStream};
 use crate::config::Config;
+use crate::sessions::{ResumeTarget, SessionEntry, SessionLog, age_label, now_ms, resolve_resume};
 
 use super::app::{App, SlashAction, parse_slash};
+use super::git;
 use super::guard::TerminalGuard;
+use super::paste::{PASTE_GAP, PasteCoalescer};
 use super::render::{self, TerminalView};
 use super::viewport::Line;
 
@@ -25,8 +32,58 @@ const POLL_INTERVAL: Duration = Duration::from_millis(80);
 /// How many lines of terminal output to show in the pinned pane.
 const TERMINAL_OUTPUT_LINES: usize = 60;
 
+/// How often the status-bar git summary refreshes while idle.
+const GIT_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Drives the status-bar git indicator: at most one refresh in flight,
+/// rate-limited to [`GIT_REFRESH_INTERVAL`], plus an on-demand kick (set right
+/// after a turn ends, when the agent has likely touched files). Refreshes run
+/// as detached tasks so a slow `git status` never blocks the event loop.
+struct GitTicker {
+    /// The in-flight refresh, if any.
+    pending: Option<JoinHandle<Option<git::GitSummary>>>,
+    /// When the last refresh was started.
+    last_refresh: Instant,
+    /// Start the next refresh regardless of the interval.
+    force: bool,
+}
+
+impl GitTicker {
+    fn new() -> Self {
+        Self {
+            pending: None,
+            last_refresh: Instant::now(),
+            force: true, // refresh immediately on the first tick
+        }
+    }
+
+    /// Collects a finished refresh (if any) and starts a new one when due.
+    async fn tick(&mut self, app: &mut App) {
+        if self.pending.as_ref().is_some_and(JoinHandle::is_finished) {
+            let handle = self.pending.take().expect("checked just above");
+            // A finished handle resolves without waiting.
+            if let Ok(Some(summary)) = handle.await {
+                app.git = Some(summary);
+            }
+        }
+        if self.pending.is_none()
+            && (self.force || self.last_refresh.elapsed() >= GIT_REFRESH_INTERVAL)
+        {
+            self.force = false;
+            self.last_refresh = Instant::now();
+            let workspace = app.workspace.clone();
+            self.pending = Some(tokio::spawn(async move { git::refresh(&workspace).await }));
+        }
+    }
+}
+
 /// Runs the interactive TUI against an initialized client.
-pub async fn run_tui(client: &AcpClient, config: &Config, app: &mut App) -> Result<(), TuiError> {
+pub async fn run_tui(
+    client: &AcpClient,
+    config: &Config,
+    app: &mut App,
+    session_log: &mut SessionLog,
+) -> Result<(), TuiError> {
     let _guard = TerminalGuard::enter().map_err(|e| TuiError::Terminal(e.to_string()))?;
     let mut stdout = io::stdout();
     let mut terminal = Terminal::new(CrosstermBackend::new(&mut stdout))
@@ -35,6 +92,8 @@ pub async fn run_tui(client: &AcpClient, config: &Config, app: &mut App) -> Resu
     let workspace = config.workspace.to_string_lossy().to_string();
 
     // Ensure a session exists (the caller usually creates it beforehand).
+    // The session is only added to the log once it has a prompt, so blank
+    // sessions never show up in /resume.
     if app.session_id.is_none() {
         match client.new_session(&workspace).await {
             Ok(id) => {
@@ -51,10 +110,31 @@ pub async fn run_tui(client: &AcpClient, config: &Config, app: &mut App) -> Resu
         }
     }
 
+    // Hint at resumable sessions for this workspace (the log is snail-side;
+    // the agent may know of more, but this is what snail recorded).
+    let resumable = session_log.resumable(&app.workspace, app.session_id.as_deref(), 10);
+    if resumable.len() > 1 {
+        app.push_line(Line::System {
+            text: format!(
+                "{} resumable sessions in this workspace - /resume to list, /resume <n|id> to load",
+                resumable.len()
+            ),
+            error: false,
+        });
+    }
+
     let mut stream: Option<PromptStream> = None;
     let mut quit = false;
+    // Coalesces replayed clipboard pastes (Windows terminals send them as
+    // individual key events; see `super::paste`).
+    let mut coalescer = PasteCoalescer::new();
+    // Status-bar git indicator (refreshed in the background; see GitTicker).
+    let mut git_ticker = GitTicker::new();
 
     while !quit {
+        // Collect any finished git refresh / start one when due.
+        git_ticker.tick(app).await;
+
         // Draw first so the UI is responsive.
         let width = terminal.size().map(|s| s.width as usize).unwrap_or(80);
         app.set_viewport_width(width.saturating_sub(2).max(1));
@@ -63,17 +143,116 @@ pub async fn run_tui(client: &AcpClient, config: &Config, app: &mut App) -> Resu
             .draw(|f| render::render(f, app, terminal_view.as_ref()))
             .map_err(|e| TuiError::Terminal(e.to_string()))?;
 
-        // Poll for one key event (bounded).
+        // Remember whether a turn was in flight so the git summary can be
+        // refreshed as soon as it ends.
+        let was_turning = app.turning;
+
+        // Poll for one event (bounded). Once events are pending, drain the
+        // whole queue without the inter-iteration pacing (draw + sleep):
+        // the paste coalescer measures gaps between *reads*, so pacing
+        // reads ~20ms+ apart would space a pasted burst's reads beyond
+        // PASTE_GAP and defeat burst detection entirely.
         if event::poll(POLL_INTERVAL).map_err(|e| TuiError::Terminal(e.to_string()))? {
-            if let Ok(Event::Key(key)) = event::read() {
-                if handle_key(key, client, app, &mut stream).await? {
-                    quit = true;
+            while !quit
+                && event::poll(Duration::ZERO).map_err(|e| TuiError::Terminal(e.to_string()))?
+            {
+                if let Ok(event) = event::read() {
+                    match event {
+                        Event::Key(key) => {
+                            if should_handle_key(&key) {
+                                let rapid = coalescer.tick();
+                                // A plain character (typed or replayed paste).
+                                let plain_char = match key.code {
+                                    KeyCode::Char(c)
+                                        if key.modifiers.is_empty()
+                                            || key.modifiers == KeyModifiers::SHIFT =>
+                                    {
+                                        Some(c)
+                                    }
+                                    _ => None,
+                                };
+                                if rapid {
+                                    if let Some(c) = plain_char {
+                                        // Buffer it; the burst flushes as one block.
+                                        coalescer.push_char(c);
+                                    } else {
+                                        // Only a non-empty burst buffer means a
+                                        // paste is in progress: a lone Enter
+                                        // right after typing still submits, it
+                                        // is not a mid-paste newline.
+                                        let burst_in_progress = !coalescer.is_empty();
+                                        flush_paste(&mut coalescer, app);
+                                        if burst_in_progress
+                                            && key.code == KeyCode::Enter
+                                            && !key.modifiers.contains(KeyModifiers::SHIFT)
+                                        {
+                                            // An Enter inside a paste burst is
+                                            // a newline, not a submit.
+                                            app.input.insert_newline();
+                                        } else if burst_in_progress && key.code == KeyCode::Tab {
+                                            // A tab inside a paste burst (code
+                                            // indentation) is literal text,
+                                            // not the toggle-thoughts key.
+                                            app.input.insert_str("\t");
+                                        } else if handle_key(
+                                            key,
+                                            client,
+                                            app,
+                                            &mut stream,
+                                            session_log,
+                                        )
+                                        .await?
+                                        {
+                                            quit = true;
+                                        }
+                                    }
+                                } else {
+                                    // First key of a new burst (or normal typing):
+                                    // flush anything buffered, then handle.
+                                    flush_paste(&mut coalescer, app);
+                                    if handle_key(key, client, app, &mut stream, session_log)
+                                        .await?
+                                    {
+                                        quit = true;
+                                    }
+                                }
+                            }
+                        }
+                        Event::Mouse(mouse) => handle_mouse(mouse, app, client, &terminal),
+                        Event::Paste(text) => {
+                            // Bracketed paste (Unix): one atomic event. Normalize
+                            // CRLF/CR and insert without ever triggering a submit.
+                            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                            app.input.insert_str(&normalized);
+                        }
+                        _ => {}
+                    }
                 }
             }
+            // The queue is drained: whatever is buffered is a complete
+            // burst, so insert it now rather than waiting for the next
+            // poll cycle.
+            flush_paste(&mut coalescer, app);
+        }
+
+        // Flush a paste burst once the inter-key gap has elapsed.
+        if !coalescer.is_empty()
+            && coalescer
+                .since_last_ms()
+                .is_some_and(|ms| ms >= PASTE_GAP.as_millis())
+        {
+            flush_paste(&mut coalescer, app);
         }
 
         // Drain pending stream events (non-blocking).
         drain_stream(&mut stream, app).await;
+
+        // A turn just ended (stop, error or cancel): the agent likely touched
+        // files, so refresh the git summary on the next frame rather than
+        // waiting for the next interval tick.
+        if was_turning && !app.turning {
+            git_ticker.force = true;
+        }
 
         // Pace frames.
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -137,13 +316,77 @@ fn tail_lines(text: &str, max: usize) -> String {
     lines[start..].join("\n")
 }
 
+/// Rows scrolled per mouse-wheel notch.
+const WHEEL_SCROLL_LINES: usize = 3;
+
+/// Handles a mouse event: the wheel scrolls the message viewport; a left
+/// click on a collapsible header row (thought or tool call) toggles the
+/// block's collapsed state.
+fn handle_mouse(
+    mouse: MouseEvent,
+    app: &mut App,
+    client: &AcpClient,
+    terminal: &Terminal<CrosstermBackend<&mut io::Stdout>>,
+) {
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            app.viewport.scroll_up(WHEEL_SCROLL_LINES);
+            return;
+        }
+        MouseEventKind::ScrollDown => {
+            app.viewport.scroll_down(WHEEL_SCROLL_LINES);
+            return;
+        }
+        MouseEventKind::Down(MouseButton::Left) => {}
+        _ => return,
+    }
+    let Ok(size) = terminal.size() else {
+        return;
+    };
+    let terminal_view = build_terminal_view(client, app);
+    if let Some(index) = render::collapsible_header_at(
+        app,
+        terminal_view.as_ref(),
+        ratatui::layout::Rect::new(0, 0, size.width, size.height),
+        mouse.row,
+        mouse.column,
+    ) {
+        app.toggle_collapsible(index);
+    }
+}
+
+/// Inserts the paste coalescer's buffered characters into the input (a no-op
+/// when the buffer is empty).
+fn flush_paste(coalescer: &mut PasteCoalescer, app: &mut App) {
+    if !coalescer.is_empty() {
+        let text = coalescer.take();
+        app.input.insert_str(&text);
+    }
+}
+
+/// Returns true if the event should be acted on.
+///
+/// On Windows crossterm reports a `Press` and a `Release` event for every
+/// physical key press (Unix terminals only report `Press`, unless the kitty
+/// keyboard protocol is active and `Repeat` events are enabled). Acting on
+/// `Release` events applies every keystroke twice, so only presses and
+/// auto-repeats are acted on.
+fn should_handle_key(key: &KeyEvent) -> bool {
+    matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+}
+
 /// Handles one key event. Returns `true` if the app should quit.
 async fn handle_key(
     key: KeyEvent,
     client: &AcpClient,
     app: &mut App,
     stream: &mut Option<PromptStream>,
+    session_log: &mut SessionLog,
 ) -> Result<bool, TuiError> {
+    if !should_handle_key(&key) {
+        return Ok(false);
+    }
+
     if key.modifiers.contains(KeyModifiers::ALT) {
         return Ok(false);
     }
@@ -168,7 +411,7 @@ async fn handle_key(
         }
         // Submit (single Enter).
         KeyCode::Enter => {
-            return handle_submit(client, app, stream).await;
+            return handle_submit(client, app, stream, session_log).await;
         }
         // Text editing.
         KeyCode::Backspace => app.input.backspace(),
@@ -183,6 +426,11 @@ async fn handle_key(
             } else {
                 app.input.cursor_home();
             }
+        }
+        // Plan-mode prefix toggle (buffer-driven: the [plan] indicator, the
+        // blue input border and the tool sandbox all follow the buffer).
+        KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.toggle_plan_prefix();
         }
         KeyCode::End => {
             if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -208,6 +456,7 @@ async fn handle_submit(
     client: &AcpClient,
     app: &mut App,
     stream: &mut Option<PromptStream>,
+    session_log: &mut SessionLog,
 ) -> Result<bool, TuiError> {
     // Don't start a new turn while one is in flight; the text stays in the
     // box for the user.
@@ -219,17 +468,38 @@ async fn handle_submit(
         return Ok(false);
     };
 
-    if let Some(slash) = parse_slash(&text) {
-        return handle_slash(client, stream, app, slash).await;
+    // Bare `/exit-plan` exits plan mode locally (no agent round-trip).
+    if text == "/exit-plan" {
+        client.tool_policy().set_plan_mode(false);
+        app.push_line(Line::System {
+            text: "plan mode: off - the next prompt runs without the plan sandbox".to_string(),
+            error: false,
+        });
+        return Ok(false);
+    }
+    // `/plan ...` and `/exit-plan ...` are ordinary prompts for the agent
+    // (the plan-prefix convention) — they must not be mistaken for slash
+    // commands.
+    if !App::is_plan_prompt(&text) && !text.starts_with("/exit-plan") {
+        if let Some(slash) = parse_slash(&text) {
+            return handle_slash(client, stream, app, slash, session_log).await;
+        }
     }
 
-    // Ordinary prompt: echo as user message, then start the turn.
+    // Ordinary prompt: echo as user message, then start the turn. A prompt
+    // starting with /plan drives the client-side sandbox for this turn.
     app.note_user_message(&text);
     app.begin_turn();
+    client
+        .tool_policy()
+        .set_plan_mode(App::is_plan_prompt(&text));
     let session_id = app.session_id.clone().unwrap_or_default();
     match client.prompt(&session_id, &text).await {
         Ok(prompt_stream) => {
             *stream = Some(prompt_stream);
+            // Record this session (and its first prompt) in the snail-side
+            // log so `/resume` can find it later.
+            session_log.touch(&session_id, &app.workspace, &text, now_ms());
         }
         Err(err) => {
             app.push_line(Line::System {
@@ -278,6 +548,7 @@ async fn handle_slash(
     stream: &mut Option<PromptStream>,
     app: &mut App,
     command: crate::ui::app::SlashCommand,
+    session_log: &mut SessionLog,
 ) -> Result<bool, TuiError> {
     match app.slash_action(&command) {
         SlashAction::Quit => Ok(true),
@@ -307,18 +578,49 @@ async fn handle_slash(
             Ok(false)
         }
         SlashAction::ResumeSession(id) => {
-            cancel_in_flight_turn(client, app, stream).await;
-            match id {
-                Some(session_id) => {
+            // Resolve the argument against the workspace's resumable sessions
+            // (prompts recorded, current session excluded): no arg lists, a
+            // digit is a list index, anything else is a unique id prefix.
+            let target = {
+                let recent = session_log.resumable(&app.workspace, app.session_id.as_deref(), 10);
+                match id.as_deref() {
+                    Some(arg) => resolve_resume(Some(arg), &recent),
+                    None => {
+                        print_session_list(session_log, app, true);
+                        ResumeTarget::List
+                    }
+                }
+            };
+            match target {
+                ResumeTarget::List => Ok(false),
+                ResumeTarget::Error(msg) => {
+                    app.push_line(Line::System {
+                        text: msg,
+                        error: true,
+                    });
+                    Ok(false)
+                }
+                ResumeTarget::Id(session_id) => {
+                    cancel_in_flight_turn(client, app, stream).await;
                     let workspace = app.workspace.to_string_lossy().to_string();
                     match client.load_session(&session_id, Some(&workspace)).await {
-                        Ok(id) => {
+                        Ok((id, replay)) => {
                             app.reset_conversation();
                             app.set_session(&id);
+                            session_log.record(&id, &app.workspace, now_ms());
                             app.push_line(Line::System {
                                 text: format!("resumed session {id}"),
                                 error: false,
                             });
+                            // Render the agent's replayed history (if any).
+                            // User chunks dismiss the welcome screen; an
+                            // empty replay leaves it up. Thoughts in the
+                            // replay carry no duration (no timing info).
+                            app.begin_replay();
+                            for event in &replay {
+                                app.handle_replay_event(event);
+                            }
+                            app.end_replay();
                         }
                         Err(err) => {
                             app.push_line(Line::System {
@@ -330,17 +632,145 @@ async fn handle_slash(
                     }
                     Ok(false)
                 }
+            }
+        }
+        SlashAction::ForgetSession(id) => {
+            match id {
+                Some(arg) => {
+                    // Same list and resolution rules as /resume (digit = list
+                    // index, else unique id prefix), so `/forget 2` drops the
+                    // second session of the list /resume shows.
+                    let recent =
+                        session_log.resumable(&app.workspace, app.session_id.as_deref(), 10);
+                    match resolve_resume(Some(&arg), &recent) {
+                        ResumeTarget::Error(msg) => {
+                            app.push_line(Line::System {
+                                text: msg,
+                                error: true,
+                            });
+                        }
+                        ResumeTarget::Id(session_id) => {
+                            let removed = session_log.remove(&session_id);
+                            // Best-effort agent-side delete (the session
+                            // store may not support it; the log removal is
+                            // what matters to snail).
+                            let _ = client.delete_session(&session_id).await;
+                            let current = app.session_id.as_deref() == Some(session_id.as_str());
+                            app.push_line(Line::System {
+                                text: format!(
+                                    "forgot session {session_id}{}",
+                                    if removed { "" } else { " (log: already gone)" }
+                                ) + if current {
+                                    " - still current; /new to switch away"
+                                } else {
+                                    ""
+                                },
+                                error: false,
+                            });
+                        }
+                        ResumeTarget::List => {}
+                    }
+                }
                 None => {
                     app.push_line(Line::System {
-                        text: "usage: /resume <session-id>".to_string(),
+                        text: "usage: /forget <session-id|index|all> - drops it from the log and asks the agent to delete it ('all' clears this workspace)".to_string(),
                         error: false,
                     });
-                    Ok(false)
+                    // The same list /resume shows and resolves against.
+                    print_session_list(session_log, app, false);
                 }
             }
+            Ok(false)
+        }
+        SlashAction::ForgetAllSessions => {
+            forget_all_sessions(client, session_log, app).await;
+            Ok(false)
         }
         SlashAction::None => Ok(false),
     }
+}
+
+/// Forgets every session recorded for the current workspace (`/forget all`):
+/// drops each from the log and asks the agent to delete it (best-effort). The
+/// live session keeps working — it just stops being resumable.
+async fn forget_all_sessions(client: &AcpClient, session_log: &mut SessionLog, app: &mut App) {
+    let removed = session_log.remove_workspace(&app.workspace);
+    if removed.is_empty() {
+        app.push_line(Line::System {
+            text: "no sessions recorded for this workspace yet".to_string(),
+            error: false,
+        });
+        return;
+    }
+    for id in &removed {
+        // Best-effort agent-side delete (same as single `/forget`).
+        let _ = client.delete_session(id).await;
+    }
+    let current_was_included = app
+        .session_id
+        .as_deref()
+        .is_some_and(|id| removed.iter().any(|removed_id| removed_id == id));
+    let plural = if removed.len() == 1 { "" } else { "s" };
+    app.push_line(Line::System {
+        text: format!(
+            "forgot {} session{plural} for this workspace{}",
+            removed.len(),
+            if current_was_included {
+                " - current session still live; /new to switch away"
+            } else {
+                ""
+            }
+        ),
+        error: false,
+    });
+}
+
+/// Prints the session list for the current workspace — the same resumable
+/// view (prompts recorded, current session excluded) that `/resume` and
+/// `/forget` both list and resolve against, so their indices correspond.
+/// `resume` picks the footer hint for the command being used.
+fn print_session_list(session_log: &SessionLog, app: &mut App, resume: bool) {
+    let recent = session_log.resumable(&app.workspace, app.session_id.as_deref(), 10);
+    if recent.is_empty() {
+        app.push_line(Line::System {
+            text: "no resumable sessions for this workspace yet".to_string(),
+            error: false,
+        });
+        return;
+    }
+    let now = now_ms();
+    app.push_line(Line::System {
+        text: format!("recent sessions in {}:", app.workspace.display()),
+        error: false,
+    });
+    for (i, entry) in recent.iter().enumerate() {
+        app.push_line(Line::System {
+            text: format_session_row(i + 1, entry, now),
+            error: false,
+        });
+    }
+    app.push_line(Line::System {
+        text: if resume {
+            "/resume <n> or /resume <id-prefix> to load one".to_string()
+        } else {
+            "/forget <n> or /forget <id-prefix> to drop one".to_string()
+        },
+        error: false,
+    });
+}
+
+/// One row of the session list: `  1  <id>  5m ago  first prompt…`.
+fn format_session_row(index: usize, entry: &SessionEntry, now: u64) -> String {
+    let age = age_label(now.saturating_sub(entry.last_used_ms));
+    let prompt: String = entry.first_prompt.chars().take(60).collect();
+    let prompt = if prompt.is_empty() {
+        "(no prompt recorded)".to_string()
+    } else if entry.first_prompt.chars().count() > 60 {
+        format!("{prompt}…")
+    } else {
+        prompt
+    };
+    format!("{index:>3}. {}  {age}  {prompt}", entry.id)
 }
 
 /// Drains the prompt stream non-blockingly.
@@ -366,5 +796,26 @@ async fn drain_stream(stream: &mut Option<PromptStream>, app: &mut App) {
             }
             Err(_) => return, // empty
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_handle_key;
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+    fn key(kind: KeyEventKind) -> KeyEvent {
+        KeyEvent::new_with_kind(KeyCode::Char('h'), KeyModifiers::empty(), kind)
+    }
+
+    #[test]
+    fn press_and_repeat_are_handled() {
+        assert!(should_handle_key(&key(KeyEventKind::Press)));
+        assert!(should_handle_key(&key(KeyEventKind::Repeat)));
+    }
+
+    #[test]
+    fn release_is_ignored() {
+        assert!(!should_handle_key(&key(KeyEventKind::Release)));
     }
 }

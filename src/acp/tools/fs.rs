@@ -28,11 +28,21 @@ const MAX_BYTES: usize = 10 * 1024 * 1024;
 /// How many bytes to sniff for null bytes before accepting the content.
 const SNIFF_BYTES: usize = 8 * 1024;
 
-/// Builds the two fs handlers (`fs/read_text_file`, `fs/write_text_file`).
+/// Builds the two fs handlers (`fs/read_text_file`, `fs/write_text_file`)
+/// with the default (unrestricted) policy.
 pub fn handlers(table: SessionTable) -> Vec<(&'static str, MethodHandler)> {
+    handlers_with(table, crate::acp::tools::policy::ToolPolicy::new())
+}
+
+/// Builds the two fs handlers with an explicit [`ToolPolicy`]. In plan mode
+/// `fs/write_text_file` is rejected; reads stay available.
+pub fn handlers_with(
+    table: SessionTable,
+    policy: crate::acp::tools::policy::ToolPolicy,
+) -> Vec<(&'static str, MethodHandler)> {
     vec![
         ("fs/read_text_file", fs_read(table.clone())),
-        ("fs/write_text_file", fs_write(table.clone())),
+        ("fs/write_text_file", fs_write(table.clone(), policy)),
     ]
 }
 
@@ -45,11 +55,15 @@ fn fs_read(table: SessionTable) -> MethodHandler {
     )
 }
 
-fn fs_write(table: SessionTable) -> MethodHandler {
+fn fs_write(table: SessionTable, policy: crate::acp::tools::policy::ToolPolicy) -> MethodHandler {
     Arc::new(
         move |params: Value| -> BoxFuture<'static, Result<Value, String>> {
             let table = table.clone();
-            Box::pin(async move { write_impl(&table, &params).await })
+            let policy = policy.clone();
+            Box::pin(async move {
+                policy.check("file writes")?;
+                write_impl(&table, &params).await
+            })
         },
     )
 }

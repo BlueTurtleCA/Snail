@@ -1,5 +1,7 @@
-//! The tool timeline: newest-first list of tool calls with per-call status
-//! and, for terminal calls, a pinned output pane.
+//! The tool-call registry: tracks tool calls so the pinned terminal output
+//! pane can find the newest call that embeds a terminal. Tool calls are
+//! rendered inline in the viewport (see [`super::viewport`]); this module is
+//! not displayed directly.
 
 use std::collections::VecDeque;
 
@@ -25,17 +27,6 @@ impl ToolStatus {
             other => ToolStatus::Other(other.to_string()),
         }
     }
-
-    /// A single-character status marker.
-    pub fn marker(&self) -> &'static str {
-        match self {
-            ToolStatus::InProgress => "~ ",
-            ToolStatus::Completed => "+ ",
-            ToolStatus::Failed => "x ",
-            ToolStatus::Cancelled => "- ",
-            ToolStatus::Other(_) => ". ",
-        }
-    }
 }
 
 /// One tool call (or two if it was updated).
@@ -50,18 +41,6 @@ pub struct ToolEntry {
     pub status: ToolStatus,
     /// Embedded terminal id (when the call embeds a terminal).
     pub terminal_id: Option<String>,
-}
-
-impl ToolEntry {
-    /// The one-line summary shown in the timeline.
-    pub fn summary(&self) -> String {
-        let label = if self.title.is_empty() {
-            self.name.clone()
-        } else {
-            self.title.clone()
-        };
-        format!("{}{}", self.status.marker(), label)
-    }
 }
 
 /// The bounded list of recent tool calls (oldest first).

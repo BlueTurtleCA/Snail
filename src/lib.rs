@@ -15,6 +15,7 @@ pub mod acp;
 pub mod cli;
 pub mod config;
 pub mod headless;
+pub mod sessions;
 pub mod ui;
 
 pub use cli::{Cli, Command};

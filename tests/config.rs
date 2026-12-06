@@ -157,6 +157,7 @@ fn defaults_for_ui_and_jobs() {
     let cwd = workspace_flag("ws", "cwd");
     let config = Config::resolve(cli, env_none, FileConfig::default(), &cwd).unwrap();
     assert!(config.echo_thoughts);
+    assert!(config.thoughts_collapsed);
     assert_eq!(config.tool_timeline_limit, 20);
     assert_eq!(config.jobs_concurrency, 1);
     assert!(config.startup_animation);
@@ -181,6 +182,7 @@ fn file_values_loaded() {
         },
         ui: UiSection {
             echo_thoughts: Some(false),
+            thoughts_collapsed: Some(false),
             tool_timeline_limit: Some(5),
             startup_animation: Some(false),
             startup_animation_ms: Some(750),
@@ -191,6 +193,7 @@ fn file_values_loaded() {
     };
     let config = Config::resolve(cli, env_none, file, &cwd).unwrap();
     assert!(!config.echo_thoughts);
+    assert!(!config.thoughts_collapsed);
     assert_eq!(config.tool_timeline_limit, 5);
     assert_eq!(config.jobs_concurrency, 3);
     assert!(!config.startup_animation);
@@ -206,7 +209,7 @@ fn from_file_parses_toml() {
     std::fs::write(
         &path,
         format!(
-            "[server]\ncommand = \"my-agent\"\nargs = [\"--flag\", \"value\"]\n\n[session]\nworkspace = \"{ws_str}\"\n\n[ui]\necho_thoughts = false\ntool_timeline_limit = 7\nstartup_animation = false\nstartup_animation_ms = 1200\n\n[jobs]\nconcurrency = 2\n"
+            "[server]\ncommand = \"my-agent\"\nargs = [\"--flag\", \"value\"]\n\n[session]\nworkspace = \"{ws_str}\"\n\n[ui]\necho_thoughts = false\nthoughts_collapsed = false\ntool_timeline_limit = 7\nstartup_animation = false\nstartup_animation_ms = 1200\n\n[jobs]\nconcurrency = 2\n"
         ),
     )
     .expect("write config");
@@ -225,6 +228,7 @@ fn from_file_parses_toml() {
     );
     assert_eq!(config.workspace, ws);
     assert!(!config.echo_thoughts);
+    assert!(!config.thoughts_collapsed);
     assert_eq!(config.tool_timeline_limit, 7);
     assert_eq!(config.jobs_concurrency, 2);
     assert!(!config.startup_animation);
@@ -260,6 +264,7 @@ fn from_file_missing_file_is_empty_config() {
     let config = Config::from_file(cli, env_none, &dir, &path).unwrap();
     assert_eq!(config.workspace, dir); // default workspace = cwd
     assert!(config.echo_thoughts);
+    assert!(config.thoughts_collapsed);
 }
 
 #[test]

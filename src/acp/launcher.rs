@@ -1,13 +1,15 @@
 //! Launching and tearing down the ACP agent subprocess.
 //!
 //! Spawns the configured server command (`[command, args...]`), pipes stdin/
-//! stdout to the transport, forwards stderr to the user's stderr, and — on
-//! shutdown — gives the agent a short grace period before force-killing it.
+//! stdout to the transport, appends the agent's stderr line-by-line to a
+//! log file, and — on shutdown — gives the agent a short grace period before
+//! force-killing it.
 //!
 //! The command string is parsed shell-style (quotes supported); no shell is
 //! involved, so `command --args` needs no extra quoting.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio::io::AsyncBufReadExt;
@@ -91,10 +93,11 @@ pub fn split_command(line: &str) -> Result<Vec<String>, LaunchError> {
     Ok(tokens)
 }
 
-/// An agent subprocess, with its pipes split for transport and stderr forwarding.
+/// An agent subprocess, with its pipes split for transport and stderr logging.
 pub struct SpawnedServer {
     child: Child,
     stderr_task: Option<JoinHandle<()>>,
+    log_path: Option<PathBuf>,
 }
 
 impl SpawnedServer {
@@ -109,11 +112,18 @@ impl SpawnedServer {
         self.child.stdout.take()
     }
 
+    /// The log file the agent's stderr is appended to, if one is configured.
+    /// `None` when the home directory is unknown — in that case the stderr
+    /// lines are drained and discarded.
+    pub fn stderr_log_path(&self) -> Option<&Path> {
+        self.log_path.as_deref()
+    }
+
     /// Gracefully shuts the agent down: the stdin pipe is already closed by
     /// the transport (the agent exits on stdin EOF); wait with a grace period
     /// and force-kill if the agent is still alive.
     pub async fn shutdown(mut self) -> ShutdownOutcome {
-        // Stop the stderr forwarder and release the handle before waiting.
+        // Stop the stderr logger and release the handle before waiting.
         if let Some(task) = self.stderr_task.take() {
             task.abort();
         }
@@ -142,7 +152,7 @@ pub enum ShutdownOutcome {
     Killed,
 }
 
-/// Spawns the server command and returns the child plus the stderr forwarder.
+/// Spawns the server command and returns the child plus the stderr logger.
 pub async fn spawn(command_line: &str) -> Result<SpawnedServer, LaunchError> {
     let tokens = split_command(command_line)?;
     spawn_argv(tokens).await
@@ -166,18 +176,164 @@ pub async fn spawn_argv(tokens: Vec<String>) -> Result<SpawnedServer, LaunchErro
 
     let mut child = command.spawn().map_err(LaunchError::Spawn)?;
 
-    // Forward the agent's stderr line-by-line to our stderr (so Terrapin's
-    // diagnostics are visible). Stdio is piped so this never mixes into stdout.
+    // Append the agent's stderr line-by-line to the log file (see
+    // [`forward_stderr_to_log`]). stderr is piped so this never mixes into
+    // stdout or corrupts the alternate-screen TUI.
+    let log_path = default_log_path();
     let stderr_task = child.stderr.take().map(|stderr| {
+        let log_path = log_path.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let _ = tokio::io::stderr()
-                    .write_all(format!("[agent] {line}\n").as_bytes())
-                    .await;
-            }
+            forward_stderr_to_log(stderr, log_path).await;
         })
     });
 
-    Ok(SpawnedServer { child, stderr_task })
+    Ok(SpawnedServer {
+        child,
+        stderr_task,
+        log_path,
+    })
+}
+
+/// The default stderr log file (`~/.snail/agent.log`), or `None` when the
+/// home directory cannot be determined.
+fn default_log_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    log_path_for_home(home.as_deref())
+}
+
+/// `~/.snail/agent.log` for the given home directory.
+fn log_path_for_home(home: Option<&Path>) -> Option<PathBuf> {
+    home.map(|h| h.join(".snail").join("agent.log"))
+}
+
+/// Drains the agent's stderr line-by-line, appending each line to the log
+/// file. Draining always happens: if the log file cannot be created or is
+/// not writable, the lines are discarded (the child never blocks on a full
+/// stderr pipe).
+async fn forward_stderr_to_log<R>(stderr: R, log_path: Option<PathBuf>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut file = match &log_path {
+        Some(path) => {
+            if let Some(parent) = path.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            tokio::fs::File::create(path).await.ok()
+        }
+        None => None,
+    };
+
+    let mut lines = BufReader::new(stderr).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if let Some(file) = file.as_mut() {
+            let _ = file.write_all(line.as_bytes()).await;
+            let _ = file.write_all(b"\n").await;
+        }
+    }
+
+    if let Some(mut file) = file {
+        let _ = file.flush().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("snail-log-test-{tag}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn log_path_for_home_returns_snail_agent_log() {
+        let home = PathBuf::from("/tmp/fakehome");
+        let path = log_path_for_home(Some(&home)).expect("log path");
+        assert!(
+            path.starts_with(&home),
+            "path {path:?} should start with {home:?}"
+        );
+        assert!(
+            path.ends_with(".snail/agent.log"),
+            "path {path:?} should end with .snail/agent.log"
+        );
+    }
+
+    #[test]
+    fn log_path_for_home_without_home_returns_none() {
+        assert!(log_path_for_home(None).is_none());
+    }
+
+    #[tokio::test]
+    async fn stderr_lines_are_written_to_log_file() {
+        let dir = temp_dir("write");
+        let log_path = dir.join("agent.log");
+
+        let (mut child_end, reader_end) = tokio::io::duplex(1024);
+        let writer = tokio::spawn(async move {
+            child_end
+                .write_all(b"[DEBUG] hello\n[DEBUG] world\n")
+                .await
+                .unwrap();
+            child_end.shutdown().await.unwrap();
+        });
+
+        forward_stderr_to_log(reader_end, Some(log_path.clone())).await;
+        writer.await.unwrap();
+
+        let contents = std::fs::read_to_string(&log_path).expect("log file should be written");
+        assert_eq!(contents, "[DEBUG] hello\n[DEBUG] world\n");
+    }
+
+    #[tokio::test]
+    async fn stderr_is_drained_even_without_a_log_file() {
+        let (mut child_end, reader_end) = tokio::io::duplex(1024);
+        let writer = tokio::spawn(async move {
+            child_end.write_all(b"line1\nline2\n").await.unwrap();
+            child_end.shutdown().await.unwrap();
+        });
+
+        // No home directory: the lines are discarded but still drained so the
+        // child never blocks.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            forward_stderr_to_log(reader_end, None),
+        )
+        .await
+        .expect("draining should complete");
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unwritable_log_path_falls_back_to_discard() {
+        // Force the log open to fail: the file's parent is an existing *file*.
+        let dir = temp_dir("unwritable");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "x").expect("create blocker");
+        let log_path = blocker.join("agent.log");
+
+        let (mut child_end, reader_end) = tokio::io::duplex(1024);
+        let writer = tokio::spawn(async move {
+            child_end.write_all(b"line1\nline2\n").await.unwrap();
+            child_end.shutdown().await.unwrap();
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            forward_stderr_to_log(reader_end, Some(log_path)),
+        )
+        .await
+        .expect("draining should complete");
+        writer.await.unwrap();
+    }
 }

@@ -135,13 +135,17 @@ async fn spawn_with_client(config: &Config) -> Result<(acp::SpawnedServer, AcpCl
 
     // Install the real fs/terminal handlers (Plan 03): file reads/writes and
     // process spawning are mediated by the client, confined to the session's
-    // workspace root.
-    for (method, handler) in tools::fs::handlers(client.workspace_table()) {
+    // workspace root, and subject to the shared tool policy (plan mode).
+    for (method, handler) in
+        tools::fs::handlers_with(client.workspace_table(), client.tool_policy())
+    {
         client.transport().register_handler(method, handler).await;
     }
-    for (method, handler) in
-        tools::terminal::handlers(client.workspace_table(), client.terminal_registry())
-    {
+    for (method, handler) in tools::terminal::handlers_with_policy(
+        client.workspace_table(),
+        client.terminal_registry(),
+        client.tool_policy(),
+    ) {
         client.transport().register_handler(method, handler).await;
     }
 
@@ -188,16 +192,31 @@ async fn run_ui(cli: &Cli) -> i32 {
     let mut app = App::new(
         config.workspace.clone(),
         config.echo_thoughts,
+        config.thoughts_collapsed,
         config.tool_timeline_limit,
     );
     app.set_agent_info(&agent_name, &agent_version, info.protocol_version);
 
     // TUI (creates/reuses the session itself; errors are shown in the UI).
-    let ui_result = run_tui(&client, &config, &mut app).await;
+    let agent_log = server.stderr_log_path().map(|p| p.to_path_buf());
+
+    // The snail-side session log (for /resume and /forget); falls back to an
+    // in-memory log when the home directory is unknown.
+    let mut session_log = match snail::sessions::SessionLog::default_path() {
+        Some(path) => snail::sessions::SessionLog::load(path),
+        None => snail::sessions::SessionLog::disabled(),
+    };
+
+    let ui_result = run_tui(&client, &config, &mut app, &mut session_log).await;
 
     // Shut down cleanly regardless.
     let _ = client.shutdown().await;
     let _ = server.shutdown().await;
+
+    // Let the user know where the agent's diagnostics went.
+    if let Some(path) = agent_log {
+        eprintln!("agent log: {}", path.display());
+    }
 
     match ui_result {
         Ok(()) => 0,
@@ -283,6 +302,8 @@ async fn run_headless_with_prompt(cli: &Cli, mode: HeadlessMode, prompt: &str) -
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout);
 
+    let agent_log = server.stderr_log_path().map(|p| p.to_path_buf());
+
     let outcome = match mode {
         HeadlessMode::Print => headless::run_print(&client, &session_id, prompt, &mut out).await,
         HeadlessMode::Json => headless::run_json(&client, &session_id, prompt, &mut out).await,
@@ -290,6 +311,11 @@ async fn run_headless_with_prompt(cli: &Cli, mode: HeadlessMode, prompt: &str) -
 
     let _ = client.shutdown().await;
     let _ = server.shutdown().await;
+
+    // Let the user know where the agent's diagnostics went.
+    if let Some(path) = agent_log {
+        eprintln!("agent log: {}", path.display());
+    }
 
     match outcome {
         Ok(outcome) => outcome.exit_code(),

@@ -8,7 +8,7 @@
 
 pub mod fake_server;
 
-pub use fake_server::{Behavior, FakeAgent, RecordedReply, ScriptStep, spawn_fake};
+pub use fake_server::{Behavior, FakeAgent, RecordedReply, Replay, ScriptStep, spawn_fake};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};

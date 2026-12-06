@@ -64,6 +64,17 @@ pub struct RecordedReply {
     pub error: Option<Value>,
 }
 
+/// The history the fake replays when `session/load` targets a known session.
+#[derive(Debug, Clone, Default)]
+pub struct Replay {
+    /// The session id `session/load` must target to trigger the replay.
+    pub session_id: String,
+    /// Full `session/update` notification payloads (envelopes included),
+    /// emitted in order *before* the load response — the way a real agent
+    /// replays stored history for `loadSession`-capable sessions.
+    pub notifications: Vec<Value>,
+}
+
 /// What the fake does for one test.
 #[derive(Debug, Clone, Default)]
 pub struct Behavior {
@@ -74,6 +85,9 @@ pub struct Behavior {
     pub cancel_window: Option<Duration>,
     /// fs/terminal requests the fake sends during the first prompt.
     pub script: Vec<ScriptStep>,
+    /// The history to replay for a matching `session/load` (see [`Replay`]).
+    /// `None` = plain id-echo load with no updates.
+    pub replay: Option<Replay>,
 }
 
 /// Writes one line to the fake's stdout (the client's stdin is separate).
@@ -301,6 +315,16 @@ async fn run(
                                     .and_then(|s| s.as_str())
                                     .unwrap_or("")
                                     .to_string();
+                                // Replay the stored history first (updates
+                                // before the response), the way a real agent
+                                // does for a loaded session.
+                                if let Some(replay) =
+                                    behavior.replay.as_ref().filter(|r| r.session_id == sid)
+                                {
+                                    for notification in &replay.notifications {
+                                        write_line(&writer, notification).await;
+                                    }
+                                }
                                 write_line(
                                     &writer,
                                     &json!({

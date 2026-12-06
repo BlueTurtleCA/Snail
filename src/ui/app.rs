@@ -5,6 +5,9 @@
 //! session, cancel, quit); the app itself never touches the network.
 
 use std::path::PathBuf;
+use std::time::Instant;
+
+use serde_json::Value;
 
 use crate::acp::PromptEvent;
 
@@ -21,6 +24,11 @@ pub enum SlashCommand {
     Quit,
     New,
     Resume(Option<String>),
+    /// `/forget <id>` — drop a session from the log (and ask the agent to
+    /// delete it, best-effort).
+    Forget(Option<String>),
+    /// `/forget all` — drop every session recorded for the current workspace.
+    ForgetAll,
     /// An unknown command (kept for error reporting).
     Unknown(String),
 }
@@ -36,6 +44,11 @@ pub enum SlashAction {
     NewSession,
     /// Load an existing session (`None` = the caller asks for an id).
     ResumeSession(Option<String>),
+    /// Forget a session: remove it from the log and ask the agent to delete
+    /// it (best-effort). `None` = the caller shows the usage hint.
+    ForgetSession(Option<String>),
+    /// Forget every session recorded for the current workspace.
+    ForgetAllSessions,
 }
 
 /// Parses a slash command from raw input text. Returns `None` for ordinary
@@ -64,6 +77,12 @@ pub fn parse_slash(text: &str) -> Option<SlashCommand> {
         } else {
             Some(arg.to_string())
         }),
+        "forget" if arg.eq_ignore_ascii_case("all") => SlashCommand::ForgetAll,
+        "forget" => SlashCommand::Forget(if arg.is_empty() {
+            None
+        } else {
+            Some(arg.to_string())
+        }),
         other => SlashCommand::Unknown(other.to_string()),
     };
     Some(command)
@@ -84,8 +103,12 @@ pub struct App {
     pub usage: Option<(u64, u64)>,
     /// Whether to echo thought chunks.
     pub echo_thoughts: bool,
-    /// Whether thought lines are currently shown (collapsible).
-    pub thoughts_visible: bool,
+    /// Whether thinking blocks start collapsed when created (per-block toggles flip individual blocks; the global toggle flips all of them).
+    pub thoughts_collapsed: bool,
+    /// Whether the welcome screen (snail art + name, pinned to the top-left
+    /// of the viewport) is showing: up for a fresh conversation, dismissed by
+    /// the first prompt, and back after `/new`.
+    pub welcome: bool,
     /// The messages shown in the viewport.
     pub viewport: Viewport,
     /// The recent tool calls.
@@ -98,6 +121,10 @@ pub struct App {
     pub turning: bool,
     /// Status for the status bar (e.g. "ready").
     pub status: String,
+    /// The latest git summary for the status bar (refreshed in the
+    /// background by the TUI; `None` until the first refresh or when the
+    /// workspace is not a repository).
+    pub git: Option<super::git::GitSummary>,
     /// The last stopReason from a turn.
     pub last_stop_reason: Option<String>,
     /// The rendered viewport width (set by the renderer each frame; used to
@@ -106,10 +133,21 @@ pub struct App {
     /// The kind of line currently open for appending streamed chunks. Sealed
     /// at the start of every turn so chunks never merge into a stale line.
     stream_open: Option<StreamKind>,
+    /// Start time of the currently open thought block (None when no thought is open).
+    thought_started_at: Option<Instant>,
+    /// True while a `session/load` replay is being rendered. Replayed thought
+    /// blocks carry no duration: the replay has no timing information, so the
+    /// live counter and the stamped duration are both suppressed.
+    replaying: bool,
 }
 
 impl App {
-    pub fn new(workspace: PathBuf, echo_thoughts: bool, timeline_limit: usize) -> Self {
+    pub fn new(
+        workspace: PathBuf,
+        echo_thoughts: bool,
+        thoughts_collapsed: bool,
+        timeline_limit: usize,
+    ) -> Self {
         Self {
             workspace,
             agent_name: "(unknown)".to_string(),
@@ -118,16 +156,20 @@ impl App {
             session_id: None,
             usage: None,
             echo_thoughts,
-            thoughts_visible: echo_thoughts,
+            thoughts_collapsed,
+            welcome: true,
             viewport: Viewport::new(500),
             timeline: Timeline::new(timeline_limit),
             input: InputArea::new(),
             error: None,
             turning: false,
             status: "ready".to_string(),
+            git: None,
             last_stop_reason: None,
             display_width: 80,
             stream_open: None,
+            thought_started_at: None,
+            replaying: false,
         }
     }
 
@@ -164,6 +206,9 @@ impl App {
         self.turning = false;
         self.status = "ready".to_string();
         self.stream_open = None;
+        self.thought_started_at = None;
+        self.replaying = false;
+        self.welcome = true;
     }
 
     /// The header info for rendering.
@@ -178,9 +223,11 @@ impl App {
         }
     }
 
-    /// Records the user's message in the viewport (user face).
+    /// Records the user's message in the viewport (user face). The first
+    /// user message dismisses the welcome screen.
     pub fn note_user_message(&mut self, text: &str) {
         if !text.trim().is_empty() {
+            self.welcome = false;
             self.push_line(Line::User {
                 text: text.to_string(),
             });
@@ -204,13 +251,47 @@ impl App {
         Some(text)
     }
 
+    /// Whether the input buffer is in plan mode: it starts (after any
+    /// whitespace) with `/plan`. Drives the `[plan]` indicator, the blue
+    /// input border, and the tool sandbox for the submitted prompt.
+    pub fn plan_active(&self) -> bool {
+        Self::is_plan_prompt(&self.input.text())
+    }
+
+    /// Whether a prompt text is a plan prompt (starts with `/plan`). Shared
+    /// by the buffer-driven indicator and the submit-time sandbox switch
+    /// (the buffer is already cleared by then).
+    pub fn is_plan_prompt(text: &str) -> bool {
+        text.trim_start().starts_with("/plan")
+    }
+
+    /// Ctrl+P: cycles the plan prefix on the input buffer —
+    /// none → `/plan ` → `/exit-plan ` → none. Existing text is preserved
+    /// (the `/plan` prefix is swapped for `/exit-plan`); the cursor lands at
+    /// the end of the buffer either way.
+    pub fn toggle_plan_prefix(&mut self) {
+        let text = self.input.text();
+        let trimmed = text.trim_start();
+        let replacement = if let Some(stripped) = trimmed.strip_prefix("/exit-plan") {
+            // Third press: drop the prefix entirely.
+            stripped.trim_start().to_string()
+        } else if let Some(stripped) = trimmed.strip_prefix("/plan") {
+            // In plan: swap the prefix for `/exit-plan`.
+            format!("/exit-plan {}", stripped.trim_start())
+        } else {
+            // Not in plan: add the prefix.
+            format!("/plan {trimmed}")
+        };
+        self.input.set_text(&replacement);
+    }
+
     /// The action for a slash command (after printing help/status into the
     /// viewport, which the caller is responsible for).
     pub fn slash_action(&mut self, command: &SlashCommand) -> SlashAction {
         match command {
             SlashCommand::Help => {
                 self.push_line(Line::System {
-                    text: "help: /new  /resume <id>  /status  /help  /quit\nkeys: Enter submit - Shift+Enter newline - Esc/Ctrl+C cancel - Up/Down scroll - t toggle thoughts".to_string(),
+                    text: "help: /new  /resume [id]  /forget <id|all>  /status  /help  /quit  /exit-plan\nkeys: Enter submit - Shift+Enter newline - Esc/Ctrl+C cancel - Ctrl+P cycle /plan - /exit-plan prefix - wheel or PageUp/PageDown scroll - Ctrl+Home/End jump - Tab toggle thinking - click a chevron to expand/collapse".to_string(),
                     error: false,
                 });
                 SlashAction::None
@@ -222,11 +303,11 @@ impl App {
                     .unwrap_or_else(|| "n/a".to_string());
                 let session = self.session_id.as_deref().unwrap_or("(none)");
                 self.push_line(Line::System {
+                    // Full session id (not truncated) so it can be copied for
+                    // `/resume`.
                     text: format!(
-                        "status: session {} | workspace {} | {}",
-                        &session[..session.len().min(8)],
-                        self.workspace.display(),
-                        usage
+                        "status: session {session} | workspace {} | {usage}",
+                        self.workspace.display()
                     ),
                     error: false,
                 });
@@ -235,6 +316,8 @@ impl App {
             SlashCommand::Quit => SlashAction::Quit,
             SlashCommand::New => SlashAction::NewSession,
             SlashCommand::Resume(id) => SlashAction::ResumeSession(id.clone()),
+            SlashCommand::Forget(id) => SlashAction::ForgetSession(id.clone()),
+            SlashCommand::ForgetAll => SlashAction::ForgetAllSessions,
             SlashCommand::Unknown(name) => {
                 self.push_line(Line::System {
                     text: format!("unknown command /{name} - try /help"),
@@ -256,7 +339,7 @@ impl App {
                 self.append_stream_chunk(StreamKind::Assistant, text);
             }
             PromptEvent::ThoughtChunk { text } => {
-                if self.thoughts_visible {
+                if self.echo_thoughts {
                     self.append_stream_chunk(StreamKind::Thought, text);
                 }
             }
@@ -264,10 +347,13 @@ impl App {
                 tool_call_id,
                 name,
                 title,
+                kind,
                 status,
                 terminal_id,
-                ..
+                raw,
             } => {
+                // Keep the timeline in sync (it drives the pinned terminal
+                // pane), and render the call inline in the viewport.
                 self.timeline.upsert_call(
                     tool_call_id,
                     name.as_deref().unwrap_or(""),
@@ -275,6 +361,17 @@ impl App {
                     status,
                     terminal_id.clone(),
                 );
+                self.push_line(Line::ToolCall {
+                    id: tool_call_id.clone(),
+                    kind: kind.as_deref().unwrap_or("other").to_string(),
+                    name: name.as_deref().unwrap_or("").to_string(),
+                    title: title.as_deref().unwrap_or("").to_string(),
+                    status: status.clone(),
+                    params: format_params(raw),
+                    collapsed: true,
+                });
+                // A tool call interrupts any open streamed line.
+                self.stream_open = None;
             }
             PromptEvent::ToolCallUpdate {
                 tool_call_id,
@@ -284,6 +381,26 @@ impl App {
             } => {
                 self.timeline
                     .apply_update(tool_call_id, title.as_deref(), status);
+                if !self.viewport.update_tool_call(
+                    tool_call_id,
+                    title.as_deref(),
+                    status,
+                    None, // updates never carry new params
+                    self.display_width,
+                ) {
+                    // Unknown id: surface the update as a new inline line so
+                    // it is not lost.
+                    self.push_line(Line::ToolCall {
+                        id: tool_call_id.clone(),
+                        kind: "other".to_string(),
+                        name: String::new(),
+                        title: title.as_deref().unwrap_or("").to_string(),
+                        status: status.clone(),
+                        params: None,
+                        collapsed: true,
+                    });
+                    self.stream_open = None;
+                }
             }
             PromptEvent::UsageUpdate { used, size, .. } => {
                 if let (Some(u), Some(s)) = (used.as_ref(), size.as_ref()) {
@@ -293,6 +410,7 @@ impl App {
                 }
             }
             PromptEvent::StopReason { stop_reason } => {
+                self.seal_open_thought();
                 self.turning = false;
                 self.last_stop_reason = Some(stop_reason.clone());
                 self.status = if stop_reason == "end_turn" {
@@ -302,6 +420,7 @@ impl App {
                 };
             }
             PromptEvent::Error { message } => {
+                self.seal_open_thought();
                 self.turning = false;
                 self.status = "error".to_string();
                 self.error = Some(message.clone());
@@ -312,26 +431,61 @@ impl App {
         }
     }
 
-    /// Toggles thought visibility (the `t` key).
+    /// Applies a replayed history event (`session/load`) to the app state.
+    /// Identical to [`handle_event`] except user-message chunks are shown:
+    /// the replay is the only source of past user messages (a live turn's
+    /// mirror is suppressed there because the submit already echoed it).
+    pub fn handle_replay_event(&mut self, event: &PromptEvent) {
+        match event {
+            PromptEvent::UserMessageChunk { text } => self.note_user_message(text),
+            other => self.handle_event(other),
+        }
+    }
+
+    /// Marks the start of a `session/load` replay. Thought blocks rendered
+    /// while replaying get no duration (live counter or stamped) — the replay
+    /// carries no timing information. Wrap the replay loop with this and
+    /// [`end_replay`](Self::end_replay).
+    pub fn begin_replay(&mut self) {
+        self.replaying = true;
+    }
+
+    /// Marks the end of a replay; live thought timing resumes with the next
+    /// turn's first thought chunk.
+    pub fn end_replay(&mut self) {
+        self.replaying = false;
+    }
+
+    /// Toggles every thought block between collapsed and expanded (the `Tab` key).
     pub fn toggle_thoughts(&mut self) {
-        self.thoughts_visible = !self.thoughts_visible;
+        self.thoughts_collapsed = !self.thoughts_collapsed;
+        self.viewport
+            .set_all_thoughts_collapsed(self.thoughts_collapsed);
+    }
+
+    /// Toggles one collapsible block (thought or tool call) — clicking its
+    /// chevron.
+    pub fn toggle_collapsible(&mut self, index: usize) {
+        self.viewport.toggle_collapsed_at(index);
+    }
+
+    /// The live elapsed milliseconds of the currently open thought block.
+    pub fn current_thought_elapsed_ms(&self) -> Option<u64> {
+        self.thought_started_at
+            .map(|t| t.elapsed().as_millis() as u64)
     }
 
     /// Toggles thought echoing at the config level.
     pub fn set_echo_thoughts(&mut self, echo: bool) {
         self.echo_thoughts = echo;
         if !echo {
-            self.thoughts_visible = false;
+            self.seal_open_thought();
         }
-    }
-
-    /// Whether thought lines are rendered.
-    pub fn thoughts_are_visible(&self) -> bool {
-        self.thoughts_visible && self.echo_thoughts
     }
 
     /// Clears the turn state (used when a new turn starts or is cancelled).
     pub fn begin_turn(&mut self) {
+        self.seal_open_thought();
         self.turning = true;
         self.stream_open = None;
         self.status = "working...".to_string();
@@ -351,6 +505,9 @@ impl App {
         {
             return;
         }
+        // The line of the previous kind (if any) is finished: stamp the
+        // duration onto any open thought block.
+        self.seal_open_thought();
         if text.trim().is_empty() {
             return;
         }
@@ -360,10 +517,24 @@ impl App {
             },
             StreamKind::Thought => Line::Thought {
                 text: text.to_string(),
+                collapsed: self.thoughts_collapsed,
+                duration_ms: None,
             },
         };
         self.viewport.push(line, self.display_width);
+        if kind == StreamKind::Thought && !self.replaying {
+            self.thought_started_at = Some(Instant::now());
+        }
         self.stream_open = Some(kind);
+    }
+
+    /// Stamps the duration of the currently open thought block (if any).
+    fn seal_open_thought(&mut self) {
+        let Some(start) = self.thought_started_at.take() else {
+            return;
+        };
+        let ms = start.elapsed().as_millis() as u64;
+        self.viewport.seal_last_thought(ms);
     }
 
     /// Records a cancelled turn.
@@ -378,14 +549,40 @@ impl App {
 
     /// Records a turn that failed (e.g. transport/prompt error).
     pub fn note_turn_error(&mut self, message: &str) {
+        self.seal_open_thought();
         self.turning = false;
         self.status = "error".to_string();
         self.error = Some(message.to_string());
     }
 
-    /// Push a viewport line (keeping reading position).
+    /// Push a viewport line (keeping reading position). Any open thought
+    /// block is sealed before the new line is pushed.
     pub fn push_line(&mut self, line: Line) {
+        self.seal_open_thought();
         self.viewport.push(line, self.display_width);
+    }
+}
+
+/// Formats a tool call's `rawInput` (the parameters sent to the tool) as
+/// `key: value` lines, one per top-level parameter. Returns `None` when there
+/// is no usable input, so the expanded detail just omits the section.
+fn format_params(raw: &Value) -> Option<String> {
+    let params = raw.get("rawInput")?.as_object()?;
+    if params.is_empty() {
+        return None;
+    }
+    let lines = params
+        .iter()
+        .map(|(key, value)| format!("{key}: {}", format_param_value(value)));
+    Some(lines.collect::<Vec<_>>().join("\n"))
+}
+
+/// One parameter value as display text: strings are shown bare, anything
+/// else (numbers, bools, nested objects/arrays) as JSON.
+fn format_param_value(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -394,7 +591,7 @@ mod tests {
     use super::*;
 
     fn app() -> App {
-        App::new(PathBuf::from("/ws"), true, 20)
+        App::new(PathBuf::from("/ws"), true, true, 20)
     }
 
     #[test]
@@ -409,12 +606,90 @@ mod tests {
             parse_slash("/resume abc-123"),
             Some(SlashCommand::Resume(Some("abc-123".to_string())))
         );
+        assert_eq!(parse_slash("/forget"), Some(SlashCommand::Forget(None)));
+        assert_eq!(
+            parse_slash("/forget abc-123"),
+            Some(SlashCommand::Forget(Some("abc-123".to_string())))
+        );
+        assert_eq!(parse_slash("/forget all"), Some(SlashCommand::ForgetAll));
+        assert_eq!(parse_slash("/forget ALL"), Some(SlashCommand::ForgetAll));
+        // `all` is a keyword, not a prefix: an id starting with "all" still
+        // resolves as an ordinary id.
+        assert_eq!(
+            parse_slash("/forget allison"),
+            Some(SlashCommand::Forget(Some("allison".to_string())))
+        );
         assert_eq!(
             parse_slash("/bogus"),
             Some(SlashCommand::Unknown("bogus".to_string()))
         );
         assert_eq!(parse_slash("hello"), None);
         assert_eq!(parse_slash(" /help "), Some(SlashCommand::Help));
+    }
+
+    #[test]
+    fn plan_buffer_is_not_a_slash_command() {
+        // `/plan ...` must reach the agent as an ordinary prompt: parse_slash
+        // has no Plan command, and handle_submit bypasses the parser for
+        // anything `is_plan_prompt` accepts (plus `/exit-plan ...`).
+        assert!(App::is_plan_prompt("/plan design a thing"));
+        assert!(!App::is_plan_prompt("/exit-plan fix the bug"));
+        assert!(matches!(
+            parse_slash("/plan design a thing"),
+            Some(SlashCommand::Unknown(_))
+        ));
+    }
+
+    #[test]
+    fn plan_active_follows_the_input_buffer() {
+        let mut app = app();
+        assert!(!app.plan_active());
+        app.input.insert_str("/plan design a thing");
+        assert!(app.plan_active());
+        // Leading whitespace still counts.
+        let mut padded = App::new(PathBuf::from("/ws"), true, true, 20);
+        padded.input.insert_str("   /plan");
+        assert!(padded.plan_active());
+        // A mid-buffer mention does not.
+        let mut mid = App::new(PathBuf::from("/ws"), true, true, 20);
+        mid.input.insert_str("ask /plan about it");
+        assert!(!mid.plan_active());
+    }
+
+    #[test]
+    fn toggle_plan_prefix_adds_and_removes() {
+        let mut app = app();
+        app.input.insert_str("fix the bug");
+        // Not in plan: adds the prefix, preserving the text.
+        app.toggle_plan_prefix();
+        assert_eq!(app.input.text(), "/plan fix the bug");
+        assert!(app.plan_active());
+        // In plan: swaps the prefix for /exit-plan.
+        app.toggle_plan_prefix();
+        assert_eq!(app.input.text(), "/exit-plan fix the bug");
+        assert!(!app.plan_active());
+        // Third press: drops the prefix entirely.
+        app.toggle_plan_prefix();
+        assert_eq!(app.input.text(), "fix the bug");
+        assert!(!app.plan_active());
+        // On an empty buffer the first press just adds the prefix.
+        let mut fresh = App::new(PathBuf::from("/ws"), true, true, 20);
+        fresh.toggle_plan_prefix();
+        assert_eq!(fresh.input.text(), "/plan ");
+        assert!(fresh.plan_active());
+    }
+
+    #[test]
+    fn exit_plan_prefix_is_not_a_plan_prompt() {
+        let mut app = app();
+        app.input.insert_str("/exit-plan fix the bug");
+        assert!(!app.plan_active());
+        // The bare command is handled at submit time (tui), not as a slash
+        // command — parse_slash must not swallow the variant with text.
+        assert!(matches!(
+            parse_slash("/exit-plan fix the bug"),
+            Some(SlashCommand::Unknown(_))
+        ));
     }
 
     #[test]
@@ -500,6 +775,30 @@ mod tests {
         assert_eq!(app.slash_action(&SlashCommand::Help), SlashAction::None);
         let text = app.viewport.lines()[0].text().to_string();
         assert!(text.contains("/help"), "missing help text: {text}");
+        assert!(text.contains("/resume"), "missing /resume in help: {text}");
+        assert!(text.contains("/forget"), "missing /forget in help: {text}");
+    }
+
+    #[test]
+    fn forget_slash_maps_to_forget_action() {
+        let mut app = app();
+        assert_eq!(
+            app.slash_action(&SlashCommand::Forget(Some("abc".into()))),
+            SlashAction::ForgetSession(Some("abc".into()))
+        );
+        assert_eq!(
+            app.slash_action(&SlashCommand::Forget(None)),
+            SlashAction::ForgetSession(None)
+        );
+    }
+
+    #[test]
+    fn forget_all_slash_maps_to_forget_all_action() {
+        let mut app = app();
+        assert_eq!(
+            app.slash_action(&SlashCommand::ForgetAll),
+            SlashAction::ForgetAllSessions
+        );
     }
 
     #[test]
@@ -544,6 +843,24 @@ mod tests {
         app.note_user_message("hello world");
         assert_eq!(app.viewport.lines().len(), 1);
         assert_eq!(app.viewport.lines()[0].text(), "hello world");
+    }
+
+    #[test]
+    fn welcome_dismisses_on_first_prompt_and_returns_on_new_session() {
+        let mut app = app();
+        assert!(app.welcome);
+        // A blank message does not count as starting the conversation.
+        app.note_user_message("   ");
+        assert!(app.welcome);
+        // The first real prompt dismisses it.
+        app.note_user_message("hello");
+        assert!(!app.welcome);
+        // Later messages do not revive it.
+        app.note_user_message("again");
+        assert!(!app.welcome);
+        // A fresh session brings it back.
+        app.reset_conversation();
+        assert!(app.welcome);
     }
 
     #[test]
@@ -606,5 +923,252 @@ mod tests {
             text: "hello".into(),
         });
         assert_eq!(app.viewport.lines().len(), 1);
+    }
+
+    #[test]
+    fn thoughts_start_collapsed_and_sealed_on_turn_end() {
+        let mut app = app();
+        app.handle_event(&PromptEvent::ThoughtChunk { text: "hm".into() });
+        assert!(matches!(
+            &app.viewport.lines()[0],
+            Line::Thought {
+                collapsed: true,
+                ..
+            }
+        ));
+        app.handle_event(&PromptEvent::StopReason {
+            stop_reason: "end_turn".into(),
+        });
+        assert!(matches!(
+            &app.viewport.lines()[0],
+            Line::Thought { duration_ms: Some(ms), .. } if *ms <= 1000
+        ));
+        assert!(app.current_thought_elapsed_ms().is_none());
+    }
+
+    #[test]
+    fn replayed_thoughts_carry_no_duration() {
+        let mut app = app();
+        app.begin_replay();
+        app.handle_replay_event(&PromptEvent::ThoughtChunk { text: "hm".into() });
+        // A following assistant chunk would seal (stamp) the thought live;
+        // during a replay it must not.
+        app.handle_replay_event(&PromptEvent::MessageChunk { text: "hi".into() });
+        app.end_replay();
+        // No live counter and no stamped duration: the header renders bare.
+        assert!(app.current_thought_elapsed_ms().is_none());
+        assert!(matches!(
+            &app.viewport.lines()[0],
+            Line::Thought {
+                duration_ms: None,
+                ..
+            }
+        ));
+        // Live turns after the replay still time their thoughts.
+        app.begin_turn();
+        app.handle_event(&PromptEvent::ThoughtChunk {
+            text: "live".into(),
+        });
+        assert!(app.current_thought_elapsed_ms().is_some());
+    }
+
+    #[test]
+    fn toggle_thoughts_flips_every_block() {
+        let mut app = app();
+        app.handle_event(&PromptEvent::ThoughtChunk { text: "hm".into() });
+        app.handle_event(&PromptEvent::MessageChunk {
+            text: "reply".into(),
+        });
+        // The assistant chunk seals the thought (stamps its duration).
+        app.toggle_thoughts();
+        assert!(!app.thoughts_collapsed);
+        assert!(matches!(
+            &app.viewport.lines()[0],
+            Line::Thought {
+                collapsed: false,
+                ..
+            }
+        ));
+        app.toggle_thoughts();
+        assert!(app.thoughts_collapsed);
+        assert!(matches!(
+            &app.viewport.lines()[0],
+            Line::Thought {
+                collapsed: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn toggle_collapsible_flips_one_block_only() {
+        let mut app = app();
+        app.handle_event(&PromptEvent::ThoughtChunk { text: "hm".into() });
+        app.toggle_collapsible(0);
+        assert!(matches!(
+            &app.viewport.lines()[0],
+            Line::Thought {
+                collapsed: false,
+                ..
+            }
+        ));
+        // The global default stays untouched.
+        assert!(app.thoughts_collapsed);
+    }
+
+    #[test]
+    fn sealed_thought_keeps_stamped_duration_after_assistant_chunk() {
+        let mut app = app();
+        app.handle_event(&PromptEvent::ThoughtChunk {
+            text: "thinking ".into(),
+        });
+        app.handle_event(&PromptEvent::MessageChunk {
+            text: "reply".into(),
+        });
+        assert!(matches!(
+            &app.viewport.lines()[0],
+            Line::Thought {
+                duration_ms: Some(_),
+                ..
+            }
+        ));
+        assert!(app.current_thought_elapsed_ms().is_none());
+    }
+
+    #[test]
+    fn tool_call_renders_inline_and_starts_collapsed() {
+        let mut app = app();
+        app.handle_event(&PromptEvent::ToolCall {
+            tool_call_id: "c1".into(),
+            name: Some("read_file".into()),
+            title: Some("Reading foo.txt".into()),
+            kind: Some("read".into()),
+            status: "in_progress".into(),
+            terminal_id: None,
+            raw: serde_json::json!({}),
+        });
+        assert_eq!(app.viewport.lines().len(), 1);
+        assert!(matches!(
+            &app.viewport.lines()[0],
+            Line::ToolCall {
+                collapsed: true,
+                kind,
+                title,
+                ..
+            } if kind == "read" && title == "Reading foo.txt"
+        ));
+        // The timeline still tracks the call (for the pinned terminal pane).
+        assert_eq!(app.timeline.len(), 1);
+    }
+
+    #[test]
+    fn tool_call_params_come_from_raw_input() {
+        let mut app = app();
+        app.handle_event(&PromptEvent::ToolCall {
+            tool_call_id: "c1".into(),
+            name: Some("read_file".into()),
+            title: Some("Reading foo.txt".into()),
+            kind: Some("read".into()),
+            status: "in_progress".into(),
+            terminal_id: None,
+            raw: serde_json::json!({
+                "toolCallId": "c1",
+                "rawInput": { "path": "foo.txt", "limit": 100 },
+            }),
+        });
+        assert!(matches!(
+            &app.viewport.lines()[0],
+            Line::ToolCall { params: Some(p), .. }
+                // serde_json maps sort keys alphabetically.
+                if p == "limit: 100\npath: foo.txt"
+        ));
+    }
+
+    #[test]
+    fn tool_call_without_raw_input_has_no_params() {
+        let mut app = app();
+        app.handle_event(&PromptEvent::ToolCall {
+            tool_call_id: "c1".into(),
+            name: Some("read_file".into()),
+            title: Some("Reading foo.txt".into()),
+            kind: Some("read".into()),
+            status: "in_progress".into(),
+            terminal_id: None,
+            raw: serde_json::json!({ "toolCallId": "c1" }),
+        });
+        assert!(matches!(
+            &app.viewport.lines()[0],
+            Line::ToolCall { params: None, .. }
+        ));
+    }
+
+    #[test]
+    fn tool_call_update_updates_the_inline_line() {
+        let mut app = app();
+        app.handle_event(&PromptEvent::ToolCall {
+            tool_call_id: "c1".into(),
+            name: Some("run_command".into()),
+            title: Some("ls".into()),
+            kind: Some("execute".into()),
+            status: "in_progress".into(),
+            terminal_id: None,
+            raw: serde_json::json!({}),
+        });
+        app.handle_event(&PromptEvent::ToolCallUpdate {
+            tool_call_id: "c1".into(),
+            title: Some("ls -la".into()),
+            status: "completed".into(),
+            raw: serde_json::json!({}),
+        });
+        assert_eq!(app.viewport.lines().len(), 1);
+        assert!(matches!(
+            &app.viewport.lines()[0],
+            Line::ToolCall { title, status, .. } if title == "ls -la" && status == "completed"
+        ));
+    }
+
+    #[test]
+    fn tool_call_update_for_unknown_id_pushes_a_new_line() {
+        let mut app = app();
+        app.handle_event(&PromptEvent::ToolCallUpdate {
+            tool_call_id: "ghost".into(),
+            title: Some("late update".into()),
+            status: "completed".into(),
+            raw: serde_json::json!({}),
+        });
+        assert_eq!(app.viewport.lines().len(), 1);
+        assert!(
+            matches!(&app.viewport.lines()[0], Line::ToolCall { title, .. } if title == "late update")
+        );
+    }
+
+    #[test]
+    fn tool_call_seals_open_thought_and_breaks_the_stream() {
+        let mut app = app();
+        app.handle_event(&PromptEvent::ThoughtChunk { text: "hm".into() });
+        app.handle_event(&PromptEvent::ToolCall {
+            tool_call_id: "c1".into(),
+            name: Some("read_file".into()),
+            title: Some("Reading".into()),
+            kind: Some("read".into()),
+            status: "in_progress".into(),
+            terminal_id: None,
+            raw: serde_json::json!({}),
+        });
+        // The thought is sealed (duration stamped) by the tool-call push.
+        assert!(matches!(
+            &app.viewport.lines()[0],
+            Line::Thought {
+                duration_ms: Some(_),
+                ..
+            }
+        ));
+        // A following assistant chunk starts a fresh line (not appended to the
+        // pre-tool-call stream).
+        app.handle_event(&PromptEvent::MessageChunk {
+            text: "after".into(),
+        });
+        assert_eq!(app.viewport.lines().len(), 3);
+        assert_eq!(app.viewport.lines()[2].text(), "after");
     }
 }

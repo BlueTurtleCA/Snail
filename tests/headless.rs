@@ -94,6 +94,7 @@ async fn print_exits_one_on_cancel() {
         wait_for_cancel: true,
         cancel_window: Some(Duration::from_secs(5)),
         script: vec![],
+        replay: None,
     })
     .await;
     let client = make_client(fake);
@@ -131,6 +132,7 @@ async fn json_exits_one_on_cancel() {
         wait_for_cancel: true,
         cancel_window: Some(Duration::from_secs(5)),
         script: vec![],
+        replay: None,
     })
     .await;
     let client = make_client(fake);

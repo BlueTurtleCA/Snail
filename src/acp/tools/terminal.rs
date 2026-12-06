@@ -184,19 +184,43 @@ impl TerminalRegistry {
     }
 }
 
-/// Builds the five terminal handlers with default deadlines.
+/// Builds the five terminal handlers with default deadlines and the default
+/// (unrestricted) policy.
 pub fn handlers(
     table: SessionTable,
     registry: TerminalRegistry,
 ) -> Vec<(&'static str, MethodHandler)> {
-    handlers_with(table, registry, DEFAULT_WAIT_TIMEOUT, DEFAULT_KILL_GRACE)
+    handlers_with_policy(
+        table,
+        registry,
+        crate::acp::tools::policy::ToolPolicy::new(),
+    )
 }
 
-/// Builds the five terminal handlers with an explicit wait deadline and
-/// kill grace period — used by tests to exercise the kill-on-timeout path.
+/// Builds the five terminal handlers with default deadlines and an explicit
+/// [`ToolPolicy`] (plan mode enforcement).
+pub fn handlers_with_policy(
+    table: SessionTable,
+    registry: TerminalRegistry,
+    policy: crate::acp::tools::policy::ToolPolicy,
+) -> Vec<(&'static str, MethodHandler)> {
+    handlers_with(
+        table,
+        registry,
+        policy,
+        DEFAULT_WAIT_TIMEOUT,
+        DEFAULT_KILL_GRACE,
+    )
+}
+
+/// Builds the five terminal handlers with an explicit [`ToolPolicy`], wait
+/// deadline and kill grace period — used by tests to exercise the
+/// kill-on-timeout path, and by the TUI to enforce plan mode. In plan mode
+/// every terminal method is rejected (terminals can write to disk).
 pub fn handlers_with(
     table: SessionTable,
     registry: TerminalRegistry,
+    policy: crate::acp::tools::policy::ToolPolicy,
     wait_timeout: Duration,
     kill_grace: Duration,
 ) -> Vec<(&'static str, MethodHandler)> {
@@ -206,12 +230,29 @@ pub fn handlers_with(
     let kill = terminal_kill(registry.clone());
     let release = terminal_release(registry.clone());
     vec![
-        ("terminal/create", create),
-        ("terminal/output", output),
-        ("terminal/wait_for_exit", wait_for_exit),
-        ("terminal/kill", kill),
-        ("terminal/release", release),
+        ("terminal/create", gated(policy.clone(), create)),
+        ("terminal/output", gated(policy.clone(), output)),
+        (
+            "terminal/wait_for_exit",
+            gated(policy.clone(), wait_for_exit),
+        ),
+        ("terminal/kill", gated(policy.clone(), kill)),
+        ("terminal/release", gated(policy, release)),
     ]
+}
+
+/// Wraps a handler so it is rejected while plan mode is on.
+fn gated(policy: crate::acp::tools::policy::ToolPolicy, handler: MethodHandler) -> MethodHandler {
+    Arc::new(
+        move |params: Value| -> BoxFuture<'static, Result<Value, String>> {
+            let policy = policy.clone();
+            let handler = handler.clone();
+            Box::pin(async move {
+                policy.check("terminal tools")?;
+                handler(params).await
+            })
+        },
+    )
 }
 
 fn terminal_create(table: SessionTable, registry: TerminalRegistry) -> MethodHandler {

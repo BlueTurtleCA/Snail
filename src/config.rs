@@ -21,6 +21,7 @@
 //!
 //! [ui]
 //! echo_thoughts = true
+//! thoughts_collapsed = true
 //! tool_timeline_limit = 20
 //! startup_animation = true
 //! startup_animation_ms = 2000
@@ -46,6 +47,8 @@ pub const CONFIG_PATH_ENV: &str = "SNAIL_CONFIG";
 
 /// Default tool-timeline length in the TUI.
 pub const DEFAULT_TIMELINE_LIMIT: usize = 20;
+/// Default collapsed state for thinking blocks in the TUI.
+pub const DEFAULT_THOUGHTS_COLLAPSED: bool = true;
 /// Default startup-animation length in milliseconds. The animation starts at
 /// launch and ends as soon as the agent has booted (or this window elapses,
 /// whichever comes first).
@@ -106,6 +109,8 @@ pub struct Config {
     pub workspace: PathBuf,
     /// Whether the TUI echoes thought chunks.
     pub echo_thoughts: bool,
+    /// Whether thinking blocks start collapsed when created (a per-block toggle can still flip them).
+    pub thoughts_collapsed: bool,
     /// Maximum number of tool-timeline entries kept in the TUI.
     pub tool_timeline_limit: usize,
     /// Whether the startup animation (snail slinking across the screen) plays
@@ -145,6 +150,7 @@ pub struct SessionSection {
 #[serde(default)]
 pub struct UiSection {
     pub echo_thoughts: Option<bool>,
+    pub thoughts_collapsed: Option<bool>,
     pub tool_timeline_limit: Option<usize>,
     pub startup_animation: Option<bool>,
     pub startup_animation_ms: Option<u64>,
@@ -194,6 +200,10 @@ impl Config {
             server,
             workspace,
             echo_thoughts: file.ui.echo_thoughts.unwrap_or(true),
+            thoughts_collapsed: file
+                .ui
+                .thoughts_collapsed
+                .unwrap_or(DEFAULT_THOUGHTS_COLLAPSED),
             tool_timeline_limit: file
                 .ui
                 .tool_timeline_limit

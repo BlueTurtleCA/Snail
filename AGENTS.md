@@ -17,14 +17,15 @@ Development notes for Snail. Everything below is the exact, CI-enforced workflow
   - `src/acp/transport.rs` — line-delimited JSON-RPC over byte streams (framing, id correlation, timeouts, handlers).
   - `src/acp/client.rs` — the AcpClient facade (initialize / sessions / prompt / cancel / delete).
   - `src/acp/events.rs` — typed session/update events.
-  - `src/acp/launcher.rs` — spawns and shuts down the agent subprocess (stderr forwarding, graceful stop).
+  - `src/acp/launcher.rs` — spawns and shuts down the agent subprocess (stderr logged to `~/.snail/agent.log`, graceful stop).
   - `src/acp/tools/mod.rs` — fs/terminal handler registry (Plan 03).
   - `src/acp/tools/registry.rs` — session → workspace table and path normalization.
   - `src/acp/tools/fs.rs` — `fs/read_text_file` / `fs/write_text_file` (workspace-confined, UTF-8, 10 MB cap, atomic writes).
   - `src/acp/tools/terminal.rs` — `terminal/create|output|wait_for_exit|kill|release` (rolling output buffer, session-scoped registry).
 - `src/config.rs` 舒 resolved configuration: CLI flags > env vars (SNAIL_ACP_SERVER_COMMAND, SNAIL_WORKSPACE, SNAIL_CONFIG) > ~/.snail/config.toml > defaults ([server], [session], [ui], [jobs]).
 - `src/headless.rs` 舒 --print / --json headless one-shot modes (stdout purity, NDJSON events, exit codes).
-- `src/ui/` 舒 interactive ratatui UI (Plan 04): app (pure state machine), viewport, timeline, input, header, render (widgets) and tui (event loop).
+- `src/sessions.rs` 舒 the snail-side session log (`~/.snail/sessions.toml`): records session ids per workspace for `/resume` / `/forget`; prunes to 50 entries / 30 days on every write.
+- `src/ui/` 舒 interactive ratatui UI (Plan 04): app (pure state machine), viewport, timeline, input, header, git (status-bar repo summary), render (widgets) and tui (event loop).
 - `tests/` 舒 integration tests (transport framing/id correlation, fake-server round trip, fs/terminal handlers, config resolution, headless print/json, CLI, smoke).
 - `tests/fixtures/` — the in-process fake ACP agent fixture and shared test helpers.
 - `tests/smoke.rs` — real-Terrapin smoke test (gated on `SNAIL_SMOKE=1` + `SNAIL_ACP_SERVER_COMMAND`).

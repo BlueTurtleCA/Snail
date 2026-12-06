@@ -4,6 +4,7 @@
 //! unit-testable:
 //! - [`viewport`]: the scrollable message list (pure).
 //! - [`header`]: the header line (pure rendering).
+//! - [`git`]: the status-bar repository summary (collector + formatting).
 //! - [`input`]: the multiline input buffer (pure).
 //! - [`timeline`]: the tool-call timeline (pure).
 //! - [`app`]: the state machine tying it all together (pure).
@@ -14,9 +15,11 @@
 
 pub mod animation;
 pub mod app;
+pub mod git;
 pub(crate) mod guard;
 pub mod header;
 pub mod input;
+pub mod paste;
 pub mod render;
 pub mod timeline;
 pub mod tui;

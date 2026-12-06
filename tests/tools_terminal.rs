@@ -74,7 +74,13 @@ fn setup(
 ) -> (SessionTable, TerminalRegistry, Vec<(&'static str, Handler)>) {
     let table = table_in(workspace);
     let registry = TerminalRegistry::new();
-    let handlers = handlers_with(table.clone(), registry.clone(), wait_timeout, kill_grace);
+    let handlers = handlers_with(
+        table.clone(),
+        registry.clone(),
+        snail::acp::tools::ToolPolicy::new(),
+        wait_timeout,
+        kill_grace,
+    );
     (table, registry, handlers)
 }
 
@@ -479,4 +485,53 @@ async fn cwd_must_exist() {
         err.contains("cwd does not exist"),
         "unexpected error: {err}"
     );
+}
+
+// ─── plan mode (sandbox policy) ─────────────────────────────────────────────
+
+#[tokio::test]
+async fn plan_mode_blocks_all_terminal_calls() {
+    let workspace = temp_dir("plan-mode-terminal");
+    let table = table_in(&workspace);
+    let registry = TerminalRegistry::new();
+    let policy = snail::acp::tools::ToolPolicy::new();
+    policy.set_plan_mode(true);
+    let handlers = handlers_with(
+        table,
+        registry,
+        policy,
+        Duration::from_secs(5),
+        Duration::from_secs(1),
+    );
+
+    let (command, args) = echo_cmd();
+    for method in [
+        "terminal/create",
+        "terminal/output",
+        "terminal/wait_for_exit",
+        "terminal/kill",
+        "terminal/release",
+    ] {
+        let handler = find_handler(&handlers, method);
+        let err = call(
+            &handler,
+            json!({"sessionId": "sess", "command": command, "args": args, "terminalId": "t-1"}),
+        )
+        .await
+        .expect_err("terminal call must be blocked in plan mode");
+        assert!(
+            err.contains("plan mode"),
+            "{method}: unexpected error: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn plan_mode_off_restores_terminal_calls() {
+    let workspace = temp_dir("plan-mode-terminal-off");
+    let (_table, _registry, handlers) =
+        setup(&workspace, Duration::from_secs(120), Duration::from_secs(5));
+    // setup() uses an unrestricted policy; a plain create must work.
+    let terminal_id = create_terminal(&handlers, "off").await;
+    assert!(!terminal_id.is_empty());
 }
