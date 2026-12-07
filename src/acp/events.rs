@@ -75,6 +75,17 @@ pub struct UsageCost {
     pub currency: String,
 }
 
+/// One entry of the agent's working plan, carried on a `plan` notification
+/// (the `update_plan` tool's full-replacement list).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanEntry {
+    /// What the task is, in one line.
+    pub content: String,
+    /// `pending`, `in_progress` or `completed` (any other status the agent
+    /// reports is kept verbatim for display).
+    pub status: String,
+}
+
 /// A typed event from a `session/prompt` turn.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PromptEvent {
@@ -110,8 +121,14 @@ pub enum PromptEvent {
         /// The raw update payload (unchanged) for forward-compat.
         raw: Value,
     },
-    /// A `plan` notification. Kept raw; plan rendering is a Plan 04 concern.
-    Plan { raw: Value },
+    /// A `plan` notification: the agent's full working-plan replacement list
+    /// (entries with a content and a `pending` / `in_progress` / `completed`
+    /// status). An empty list means the payload was malformed.
+    Plan {
+        entries: Vec<PlanEntry>,
+        /// The raw update payload (unchanged) for forward-compat.
+        raw: Value,
+    },
     /// A `compaction_update` notification.
     CompactionUpdate { raw: Value },
     /// A `usage_update` notification (`used` / `size` in tokens, optional
@@ -219,7 +236,10 @@ pub(crate) fn parse_update(notif: &Value, session_id: &str) -> Option<PromptEven
             content: update.get("content").map(|_| parse_tool_content(update)),
             raw,
         }),
-        "plan" => Some(PromptEvent::Plan { raw }),
+        "plan" => Some(PromptEvent::Plan {
+            entries: parse_plan_entries(update),
+            raw,
+        }),
         "compaction_update" => Some(PromptEvent::CompactionUpdate { raw }),
         "usage_update" => Some(PromptEvent::UsageUpdate {
             used: update.get("used").and_then(|v| v.as_u64()),
@@ -239,6 +259,37 @@ pub(crate) fn parse_update(notif: &Value, session_id: &str) -> Option<PromptEven
             params: notif.clone(),
         }),
     }
+}
+
+/// The most plan entries a single update may carry (the agent caps plans at
+/// 50; the client caps too so a rogue payload cannot bloat the UI).
+const MAX_PLAN_ENTRIES: usize = 50;
+
+/// Parses the `entries` array of a `plan` update
+/// (`entries: [{content, status}, ...]`), skipping entries that do not carry
+/// a non-empty `content` and a `status` string, and stopping at
+/// [`MAX_PLAN_ENTRIES`].
+fn parse_plan_entries(update: &Value) -> Vec<PlanEntry> {
+    let Some(entries) = update.get("entries").and_then(|e| e.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.iter().take(MAX_PLAN_ENTRIES) {
+        let Some(content) = entry.get("content").and_then(|c| c.as_str()) else {
+            continue;
+        };
+        if content.trim().is_empty() {
+            continue;
+        }
+        let Some(status) = entry.get("status").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        out.push(PlanEntry {
+            content: content.to_string(),
+            status: status.to_string(),
+        });
+    }
+    out
 }
 
 /// Extracts a terminal id from the tool_call content blocks
@@ -266,4 +317,79 @@ fn content_text(update: &Value) -> Option<String> {
             .map(|t| t.to_string());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn plan_update_parses_entries() {
+        let notif = json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "plan",
+                    "entries": [
+                        {"content": "Understand the code", "status": "completed"},
+                        {"content": "Add the panel", "status": "in_progress"},
+                        {"content": "Write tests", "status": "pending"}
+                    ]
+                }
+            }
+        });
+        match parse_update(&notif, "s1") {
+            Some(PromptEvent::Plan { entries, .. }) => {
+                assert_eq!(entries.len(), 3);
+                assert_eq!(entries[0].content, "Understand the code");
+                assert_eq!(entries[1].status, "in_progress");
+                assert_eq!(entries[2].status, "pending");
+            }
+            other => panic!("expected a Plan event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_update_skips_malformed_entries() {
+        let notif = json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "plan",
+                    "entries": [
+                        {"content": "ok", "status": "pending"},
+                        {"content": "  ", "status": "pending"},
+                        {"content": "no status"},
+                        {"status": "pending"},
+                        "not an object"
+                    ]
+                }
+            }
+        });
+        match parse_update(&notif, "s1") {
+            Some(PromptEvent::Plan { entries, .. }) => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].content, "ok");
+            }
+            other => panic!("expected a Plan event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_update_without_entries_is_empty() {
+        let notif = json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {"sessionUpdate": "plan"}
+            }
+        });
+        match parse_update(&notif, "s1") {
+            Some(PromptEvent::Plan { entries, .. }) => assert!(entries.is_empty()),
+            other => panic!("expected a Plan event, got {other:?}"),
+        }
+    }
 }

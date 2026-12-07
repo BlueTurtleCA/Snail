@@ -29,7 +29,11 @@ async fn setup() -> (AcpClient, String) {
     let client = make_client(fake);
     install_handlers(&client).await;
     let _ = client.initialize().await.expect("initialize failed");
-    let session = client.new_session(".").await.expect("session/new failed");
+    let session = client
+        .new_session(".")
+        .await
+        .expect("session/new failed")
+        .session_id;
     (client, session)
 }
 
@@ -103,7 +107,11 @@ async fn json_emits_usage_update_lines() {
     let client = make_client(fake);
     install_handlers(&client).await;
     let _ = client.initialize().await.expect("initialize failed");
-    let session = client.new_session(".").await.expect("session/new failed");
+    let session = client
+        .new_session(".")
+        .await
+        .expect("session/new failed")
+        .session_id;
 
     let mut out = Vec::new();
     let outcome = snail::headless::run_json(&client, &session, "hello", &mut out)
@@ -137,7 +145,11 @@ async fn print_exits_one_on_cancel() {
     let client = make_client(fake);
     install_handlers(&client).await;
     let _ = client.initialize().await.expect("initialize failed");
-    let session = client.new_session(".").await.expect("session/new failed");
+    let session = client
+        .new_session(".")
+        .await
+        .expect("session/new failed")
+        .session_id;
 
     // Drive the print run in a background task; cancel once the chunks
     // have had time to stream.
@@ -174,7 +186,11 @@ async fn json_exits_one_on_cancel() {
     let client = make_client(fake);
     install_handlers(&client).await;
     let _ = client.initialize().await.expect("initialize failed");
-    let session = client.new_session(".").await.expect("session/new failed");
+    let session = client
+        .new_session(".")
+        .await
+        .expect("session/new failed")
+        .session_id;
 
     let client2 = client.clone();
     let session2 = session.clone();

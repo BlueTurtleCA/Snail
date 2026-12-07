@@ -6,7 +6,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line as TuiLine, Span},
-    widgets::{Block, Borders, Padding, Paragraph},
+    widgets::{Block, Borders, Clear, Padding, Paragraph},
 };
 
 use crate::mcp::tools::ToolName;
@@ -35,9 +35,24 @@ pub struct TerminalView {
 
 /// Number of terminal-pane rows shown.
 const TERMINAL_ROWS: usize = 6;
+/// Width of the docked plan panel (the agent's working plan), in columns.
+const PLAN_PANEL_WIDTH: u16 = 34;
+/// Width of the minimized plan tab (the panel's collapsed stand-in on the
+/// right edge), in columns.
+const PLAN_TAB_WIDTH: u16 = 1;
+/// Columns of blank margin between the chat viewport and the plan panel's
+/// border, so chat text never bumps up against the panel.
+const PLAN_PANEL_GAP: u16 = 1;
+/// Smallest framed width (terminal width minus the frame margin) that shows
+/// the plan panel; narrower terminals keep the chat full-width and rely on
+/// the status-bar progress chip instead.
+const PLAN_PANEL_MIN_WIDTH: u16 = 98;
 /// Min and max input rows (grows with content, capped).
 const INPUT_MIN_ROWS: usize = 2;
 const INPUT_MAX_ROWS: usize = 5;
+/// Max pending-dock rows: queued messages beyond this collapse into a
+/// "+N more queued" summary line.
+const PENDING_MAX_ROWS: usize = 4;
 /// The frame margin: one blank row/column on each side, so the UI never
 /// touches the terminal edges.
 const FRAME_MARGIN: u16 = 1;
@@ -59,8 +74,31 @@ fn framed_area(area: Rect) -> Rect {
     }
 }
 
+/// Whether the agent has published a non-empty working plan.
+fn plan_present(app: &App) -> bool {
+    app.plan.as_ref().is_some_and(|entries| !entries.is_empty())
+}
+
+/// Whether the docked plan panel is shown: the agent has published a plan,
+/// the panel is not minimized, and the framed width leaves room for it.
+pub fn plan_panel_visible(app: &App, area: Rect) -> bool {
+    plan_present(app) && !app.plan_minimized && area.width >= PLAN_PANEL_MIN_WIDTH
+}
+
+/// Whether the minimized plan tab is shown: the agent has published a plan,
+/// the panel is minimized, and the framed width leaves room for the panel.
+pub fn plan_tab_visible(app: &App, area: Rect) -> bool {
+    plan_present(app) && app.plan_minimized && area.width >= PLAN_PANEL_MIN_WIDTH
+}
+
 /// The vertical layout of the TUI (shared by the renderer and the mouse
-/// hit-test so both agree on where things live).
+/// hit-test so both agree on where things live). The result is ten rects:
+/// header, blank, chat viewport, plan-panel gap, plan panel (or its
+/// minimized tab; zero-width when hidden), terminal pane, pending dock
+/// (zero-height when the queue is empty), blank, input, status bar. The
+/// viewport and the panel sit side by side in the message band (with a
+/// one-column gap between them), so a click inside the panel never
+/// hit-tests a chat row underneath it.
 pub fn screen_layout(
     app: &App,
     terminal_view: Option<&TerminalView>,
@@ -68,17 +106,64 @@ pub fn screen_layout(
 ) -> std::rc::Rc<[Rect]> {
     let show_terminal = terminal_view.is_some() && app.timeline.pinned_terminal().is_some();
     let terminal_rows = if show_terminal { TERMINAL_ROWS } else { 0 };
+    let plan_width = if plan_panel_visible(app, area) {
+        PLAN_PANEL_WIDTH
+    } else if plan_tab_visible(app, area) {
+        PLAN_TAB_WIDTH
+    } else {
+        0
+    };
+    // The same one-column gap keeps chat text clear of the minimized tab
+    // too.
+    let plan_gap = if plan_panel_visible(app, area) || plan_tab_visible(app, area) {
+        PLAN_PANEL_GAP
+    } else {
+        0
+    };
 
-    Layout::vertical([
+    let vertical = Layout::vertical([
         Constraint::Length(1),                                  // header
         Constraint::Length(1),                                  // blank space below the header
-        Constraint::Min(2),                                     // viewport
+        Constraint::Min(2),                                     // message band
         Constraint::Length(terminal_rows as u16),               // terminal pane
+        Constraint::Length(pending_rows(app)),                  // pending dock
         Constraint::Length(1),                                  // blank space above the input
         Constraint::Length(input_rows(app, area.width) as u16), // input
         Constraint::Length(1),                                  // status bar
     ])
-    .split(area)
+    .split(area);
+    let message = Layout::horizontal([
+        Constraint::Min(1),
+        Constraint::Length(plan_gap),
+        Constraint::Length(plan_width),
+    ])
+    .split(vertical[2]);
+
+    std::rc::Rc::from(vec![
+        vertical[0], // header
+        vertical[1], // blank below the header
+        message[0],  // chat viewport
+        message[1],  // plan-panel gap (zero-width when the panel is hidden)
+        message[2],  // plan panel or minimized tab (zero-width when hidden)
+        vertical[3], // terminal pane
+        vertical[4], // pending dock (zero-height when the queue is empty)
+        vertical[5], // blank above the input
+        vertical[6], // input
+        vertical[7], // status bar
+    ])
+}
+
+/// The number of pending-dock rows for the queued messages: one faded line
+/// each, capped at [`PENDING_MAX_ROWS`] plus a "+N more queued" summary line
+/// when the queue overflows (zero when the queue is empty).
+fn pending_rows(app: &App) -> u16 {
+    let queued = app.queued_len();
+    if queued == 0 {
+        return 0;
+    }
+    queued
+        .min(PENDING_MAX_ROWS)
+        .saturating_add(usize::from(queued > PENDING_MAX_ROWS)) as u16
 }
 
 /// Renders the whole TUI into `frame`, inside the one-cell [`FRAME_MARGIN`]
@@ -90,15 +175,68 @@ pub fn render(frame: &mut Frame, app: &App, terminal_view: Option<&TerminalView>
     render_header(frame, layout[0], app);
     // layout[1] is intentionally left blank: breathing room under the header.
     render_viewport(frame, layout[2], app);
+    // layout[3] is the plan-panel gap: intentionally left blank so chat text
+    // never bumps up against the panel border.
+    if plan_tab_visible(app, framed_area(frame.area())) {
+        render_plan_tab(frame, layout[4], app);
+    } else {
+        render_plan_panel(frame, layout[4], app);
+    }
     if show_terminal {
         if let Some(view) = terminal_view {
-            render_terminal_pane(frame, layout[3], view);
+            render_terminal_pane(frame, layout[5], view);
         }
     }
-    // layout[4] is intentionally left blank: breathing room above the input.
-    render_input(frame, layout[5], app);
-    render_status(frame, layout[6], app);
+    render_pending(frame, layout[6], app);
+    // layout[7] is intentionally left blank: breathing room above the input.
+    render_input(frame, layout[8], app);
+    render_status(frame, layout[9], app);
     render_prompt_overlay(frame, app);
+    render_config_selector(frame, app);
+    render_help_overlay(frame, app);
+}
+
+/// Renders the pending dock: the messages queued while a turn is in flight,
+/// faded above the input until the turn ends and they are delivered (the
+/// auto-send hook echoes them into the conversation at that point). Each
+/// queued message is one faded line (newlines flattened, ellipsized to the
+/// width); beyond [`PENDING_MAX_ROWS`] the overflow collapses into a
+/// "+N more queued" summary line.
+fn render_pending(frame: &mut Frame, area: Rect, app: &App) {
+    let queued: Vec<&str> = app.queued_messages().collect();
+    if queued.is_empty() || area.is_empty() {
+        return;
+    }
+    let faded = Style::default().fg(Color::DarkGray);
+    let mut lines: Vec<TuiLine> = Vec::new();
+    for text in queued.iter().take(PENDING_MAX_ROWS) {
+        let flat = text.replace('\n', " ").trim().to_string();
+        lines.push(TuiLine::from(vec![
+            Span::styled("» ", faded),
+            Span::styled(
+                ellipsize(&flat, area.width.saturating_sub(2) as usize),
+                faded,
+            ),
+        ]));
+    }
+    let extra = queued.len().saturating_sub(PENDING_MAX_ROWS);
+    if extra > 0 {
+        lines.push(TuiLine::from(Span::styled(
+            format!("+{extra} more queued"),
+            faded,
+        )));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// Truncates `text` to `width` characters, appending an ellipsis when cut.
+fn ellipsize(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(width.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 fn input_rows(app: &App, terminal_width: u16) -> usize {
@@ -272,6 +410,34 @@ pub fn collapsible_header_at(
         }
     }
     None
+}
+
+/// Whether `(row, col)` is a hit on the plan panel's minimize/restore
+/// affordance: anywhere on the minimized tab (restores the panel), or the
+/// panel's title row — its top border (minimizes it). Returns `false` when
+/// no plan panel or tab is on screen.
+pub fn plan_toggle_at(
+    app: &App,
+    terminal_view: Option<&TerminalView>,
+    area: Rect,
+    row: u16,
+    col: u16,
+) -> bool {
+    let framed = framed_area(area);
+    if !plan_tab_visible(app, framed) && !plan_panel_visible(app, framed) {
+        return false;
+    }
+    let layout = screen_layout(app, terminal_view, framed);
+    let panel = layout[4];
+    if plan_tab_visible(app, framed) {
+        return row >= panel.y
+            && row < panel.y + panel.height
+            && col >= panel.x
+            && col < panel.x + panel.width;
+    }
+    // Only the title row (the top border) collapses the panel, so clicks on
+    // the entries themselves stay inert.
+    row == panel.y && col >= panel.x && col < panel.x + panel.width
 }
 
 /// Renders one display row. `width` is the viewport width used to pad
@@ -514,6 +680,118 @@ fn render_terminal_pane(frame: &mut Frame, area: Rect, view: &TerminalView) {
     frame.render_widget(paragraph, area);
 }
 
+/// Renders the docked plan panel: the agent's working plan as a status-marked
+/// list (`✓` completed, `◐` in progress, `○` pending), with long entries
+/// word-wrapped under a hanging indent. The panel scrolls so the first
+/// in-progress entry stays visible (the bottom of the list when nothing is
+/// in progress).
+fn render_plan_panel(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(entries) = app.plan.as_ref().filter(|entries| !entries.is_empty()) else {
+        return;
+    };
+    let (done, total) = app.plan_progress().unwrap_or((0, entries.len()));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(format!(" Plan ({done}/{total}) "));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // One blank row above and below and one blank column left and right
+    // inside the border, so the bullets never touch it.
+    let inner = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .split(inner)[1];
+    let inner = Layout::horizontal([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .split(inner)[1];
+
+    // The marker takes two columns ("✓ "), so wrapped continuation lines
+    // indent to match.
+    let marker_width = 2usize;
+    let text_width = inner.width.saturating_sub(marker_width as u16).max(1) as usize;
+    let indent = " ".repeat(marker_width);
+
+    let mut lines: Vec<TuiLine> = Vec::new();
+    let mut in_progress_line: Option<usize> = None;
+    for entry in entries {
+        let (marker, style) = match entry.status.as_str() {
+            "completed" => ("✓ ", Style::default().fg(Color::Green)),
+            "in_progress" => (
+                "◐ ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            _ => ("○ ", Style::default().fg(Color::DarkGray)),
+        };
+        if entry.status == "in_progress" && in_progress_line.is_none() {
+            in_progress_line = Some(lines.len());
+        }
+        for (k, segment) in wrap_input_line(&entry.content, text_width)
+            .iter()
+            .enumerate()
+        {
+            let prefix = if k == 0 {
+                Span::styled(marker.to_string(), style)
+            } else {
+                Span::raw(indent.clone())
+            };
+            let mut spans = vec![prefix];
+            spans.push(Span::styled(segment.text.clone(), style));
+            lines.push(TuiLine::from(spans));
+        }
+    }
+
+    // Scroll so the focus row (the first in-progress entry, else the last)
+    // stays visible.
+    let max_rows = inner.height as usize;
+    let focus = in_progress_line.unwrap_or(lines.len().saturating_sub(1));
+    let scroll = focus
+        .saturating_sub(max_rows.saturating_sub(1))
+        .min(lines.len().saturating_sub(max_rows));
+    let visible: Vec<TuiLine> = lines.iter().skip(scroll).take(max_rows).cloned().collect();
+    let paragraph = Paragraph::new(visible);
+    frame.render_widget(paragraph, inner);
+}
+
+/// Renders the minimized plan tab: a one-column strip on the right edge (the
+/// panel's collapsed stand-in) with a `▸` handle at the vertical middle.
+/// Clicking the handle — or pressing Ctrl+T — restores the panel.
+fn render_plan_tab(frame: &mut Frame, area: Rect, app: &App) {
+    let block = Block::default()
+        .borders(Borders::LEFT)
+        .border_style(Style::default().fg(Color::DarkGray));
+    frame.render_widget(block, area);
+    // The handle glows green once every entry is done, cyan while work
+    // remains.
+    let all_done = app
+        .plan_progress()
+        .is_some_and(|(done, total)| done == total && total > 0);
+    let handle = Span::styled(
+        "▸",
+        Style::default()
+            .fg(if all_done { Color::Green } else { Color::Cyan })
+            .add_modifier(Modifier::BOLD),
+    );
+    let y = area.y.saturating_add(area.height / 2);
+    frame.render_widget(
+        Paragraph::new(handle),
+        Rect {
+            x: area.x,
+            y,
+            width: 1,
+            height: 1,
+        },
+    );
+}
+
 /// Renders the MCP prompt modal (when one is active) centered over the rest
 /// of the UI: the question, the choices (or the freeform line), and a hint.
 fn render_prompt_overlay(frame: &mut Frame, app: &App) {
@@ -539,14 +817,15 @@ fn render_prompt_overlay(frame: &mut Frame, app: &App) {
     }
     lines.push(TuiLine::from(""));
 
+    // The answer buffer's cursor line within `lines` (for scrolling once the
+    // wrapped content no longer fits).
+    let mut cursor_line: Option<usize> = None;
+
     match overlay.request.tool {
         ToolName::UserPrompt => {
-            let answer_text = overlay.input.text();
-            lines.push(answer_line(
-                &answer_text,
-                overlay.input_cursor_col(),
-                answer_style,
-            ));
+            let (answer, answer_cursor) = answer_lines(&overlay.input, content_width, answer_style);
+            cursor_line = Some(lines.len() + answer_cursor);
+            lines.extend(answer);
         }
         ToolName::MultipleChoice => {
             for (index, option) in overlay.request.options.iter().enumerate() {
@@ -577,13 +856,11 @@ fn render_prompt_overlay(frame: &mut Frame, app: &App) {
                 )));
             }
             if overlay.freeform_active {
-                let answer_text = overlay.input.text();
                 lines.push(TuiLine::from(""));
-                lines.push(answer_line(
-                    &answer_text,
-                    overlay.input_cursor_col(),
-                    answer_style,
-                ));
+                let (answer, answer_cursor) =
+                    answer_lines(&overlay.input, content_width, answer_style);
+                cursor_line = Some(lines.len() + answer_cursor);
+                lines.extend(answer);
             }
         }
     }
@@ -599,7 +876,24 @@ fn render_prompt_overlay(frame: &mut Frame, app: &App) {
         Style::default().fg(Color::DarkGray),
     )));
 
-    let height = (lines.len() as u16).saturating_add(2).min(area.height);
+    // The box grows downward with the wrapped content; once the content no
+    // longer fits between the borders it scrolls to keep the cursor's line
+    // visible.
+    let max_content = area.height.saturating_sub(2).max(1) as usize;
+    let scroll = match cursor_line {
+        Some(cl) if lines.len() > max_content => cl
+            .saturating_sub(max_content - 1)
+            .min(lines.len() - max_content),
+        _ => 0,
+    };
+    let visible: Vec<TuiLine> = lines
+        .iter()
+        .skip(scroll)
+        .take(max_content)
+        .cloned()
+        .collect();
+
+    let height = (visible.len() as u16).saturating_add(2);
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     let modal = Rect {
@@ -609,35 +903,315 @@ fn render_prompt_overlay(frame: &mut Frame, app: &App) {
         height,
     };
 
+    // Clear the area first: a Block only paints its border and style, so the
+    // chat glyphs underneath would otherwise stay in the buffer and show
+    // through the modal's empty cells.
+    frame.render_widget(Clear, modal);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Yellow))
         .title(format!(" {} ", overlay.request.tool.as_str()))
         .style(Style::default().bg(Color::Rgb(24, 24, 24)));
-    let paragraph = Paragraph::new(lines).block(block);
+    let paragraph = Paragraph::new(visible).block(block);
     frame.render_widget(paragraph, modal);
 }
 
-/// One answer line: the prompt glyph, the buffer text, and (when `cursor_col`
-/// is `Some`) a block cursor at that column of the first line.
-fn answer_line(text: &str, cursor_col: Option<usize>, style: Style) -> TuiLine<'static> {
-    let mut spans = vec![Span::styled("> ", style)];
-    match cursor_col {
-        Some(col) => {
-            let chars: Vec<char> = text.chars().collect();
-            let before: String = chars.iter().take(col).collect();
-            let at = chars.get(col).copied().unwrap_or(' ');
-            let after: String = chars.iter().skip(col + 1).collect();
-            spans.push(Span::styled(before, style));
-            spans.push(Span::styled(
-                at.to_string(),
-                Style::default().bg(Color::Gray).fg(Color::Black),
-            ));
-            spans.push(Span::styled(after, style));
-        }
-        None => spans.push(Span::styled(text.to_string(), style)),
+/// Renders the model / reasoning-level selector modal (when one is open):
+/// the option's label and description, its values with the cursor (the
+/// current value marked), and a hint.
+fn render_config_selector(frame: &mut Frame, app: &App) {
+    let Some(selector) = app.config_selector.as_ref() else {
+        return;
+    };
+    let area = framed_area(frame.area());
+    let width = area.width.saturating_sub(6).clamp(12, 72);
+    // Content width inside the border and one column of padding per side.
+    let content_width = width.saturating_sub(4).max(4) as usize;
+
+    let selected_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+
+    let mut lines: Vec<TuiLine> = Vec::new();
+    for segment in wrap_input_line(&selector.option.name, content_width) {
+        lines.push(TuiLine::from(Span::styled(
+            segment.text,
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
     }
-    TuiLine::from(spans)
+    if let Some(description) = &selector.option.description {
+        for segment in wrap_input_line(description, content_width) {
+            lines.push(TuiLine::from(Span::styled(
+                segment.text,
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+    }
+    lines.push(TuiLine::from(""));
+
+    for (index, option) in selector.option.options.iter().enumerate() {
+        let selected = index == selector.cursor;
+        let marker = if selected { "❯ " } else { "  " };
+        let style = if selected {
+            selected_style
+        } else {
+            Style::default()
+        };
+        let mut line = vec![Span::styled(
+            format!("{marker}{}. {}", index + 1, option.name),
+            style,
+        )];
+        if option.value == selector.option.current_value {
+            line.push(Span::styled(
+                "  (current)",
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        lines.push(TuiLine::from(line));
+    }
+
+    lines.push(TuiLine::from(""));
+    lines.push(TuiLine::from(Span::styled(
+        "↑/↓ or 1-9 select · Enter confirm · Esc cancel",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    // The list is short; clip rather than scroll (a value list taller than
+    // the terminal is out of scope).
+    let max_content = area.height.saturating_sub(2).max(1) as usize;
+    let visible: Vec<TuiLine> = lines.into_iter().take(max_content).collect();
+
+    let height = (visible.len() as u16).saturating_add(2);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let modal = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+
+    // Clear the area first (as for the prompt overlay): the chat glyphs
+    // underneath would otherwise show through the modal's empty cells.
+    frame.render_widget(Clear, modal);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(format!(" {} ", selector.option.name))
+        .style(Style::default().bg(Color::Rgb(24, 24, 24)));
+    let paragraph = Paragraph::new(visible).block(block);
+    frame.render_widget(paragraph, modal);
+}
+
+/// The `/help` popup's command section (`(command, description)` pairs).
+const HELP_COMMANDS: &[(&str, &str)] = &[
+    ("/new", "start a fresh session"),
+    ("/resume [id]", "resume a session (no argument lists them)"),
+    ("/forget <id|all>", "forget a session from the log"),
+    (
+        "/model [name]",
+        "pick the model (no argument opens the picker)",
+    ),
+    ("/reason [level]", "pick the reasoning level"),
+    ("/status", "session, model and usage info"),
+    ("/help", "this popup"),
+    ("/quit", "quit (/exit works too)"),
+];
+
+/// The `/help` popup's key section (`(keys, description)` pairs).
+const HELP_KEYS: &[(&str, &str)] = &[
+    ("Enter", "submit (queues while working)"),
+    ("Ctrl+Enter / Ctrl+S", "steer while working"),
+    ("Shift+Enter", "newline"),
+    ("Esc / Ctrl+C", "cancel"),
+    ("Ctrl+Q", "clear queued messages"),
+    ("Ctrl+P", "cycle the /plan prefix"),
+    ("Ctrl+G", "raw/rendered markdown"),
+    ("Ctrl+T", "plan panel minimize/restore"),
+    ("PageUp / PageDown / wheel", "scroll"),
+    ("Ctrl+Home / Ctrl+End", "jump to top / bottom"),
+    ("Tab", "toggle thinking"),
+];
+
+/// Renders the `/help` popup (when open) centered over the rest of the UI:
+/// the commands and keys in two sections, scrollable with the arrow keys
+/// when the content is taller than the terminal.
+fn render_help_overlay(frame: &mut Frame, app: &App) {
+    if !app.help_open {
+        return;
+    }
+    let area = framed_area(frame.area());
+    let width = area.width.saturating_sub(6).clamp(12, 72);
+    // Content width inside the border and one column of padding per side.
+    let content_width = width.saturating_sub(4).max(4) as usize;
+
+    let heading_style = Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
+    let cmd_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let desc_style = Style::default().fg(Color::DarkGray);
+
+    let mut lines: Vec<TuiLine> = Vec::new();
+    push_help_section(
+        &mut lines,
+        "commands",
+        HELP_COMMANDS,
+        content_width,
+        heading_style,
+        cmd_style,
+        desc_style,
+    );
+    lines.push(TuiLine::from(""));
+    push_help_section(
+        &mut lines,
+        "keys",
+        HELP_KEYS,
+        content_width,
+        heading_style,
+        cmd_style,
+        desc_style,
+    );
+    lines.push(TuiLine::from(""));
+    lines.push(TuiLine::from(Span::styled(
+        "↑/↓ scroll · Esc close",
+        desc_style,
+    )));
+
+    // The popup scrolls when the content is taller than the terminal (the
+    // offset is clamped here so the stored value can never over-scroll).
+    let max_content = area.height.saturating_sub(2).max(1) as usize;
+    let scroll = app.help_scroll.min(lines.len().saturating_sub(max_content));
+    let visible: Vec<TuiLine> = lines
+        .iter()
+        .skip(scroll)
+        .take(max_content)
+        .cloned()
+        .collect();
+
+    let height = (visible.len() as u16).saturating_add(2);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let modal = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+
+    // Clear the area first (as for the other modals): the chat glyphs
+    // underneath would otherwise show through the modal's empty cells.
+    frame.render_widget(Clear, modal);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(" help ")
+        .style(Style::default().bg(Color::Rgb(24, 24, 24)));
+    let paragraph = Paragraph::new(visible).block(block);
+    frame.render_widget(paragraph, modal);
+}
+
+/// Pushes one `/help` section: an uppercase heading, then one line per entry
+/// (`command` column padded and highlighted, `description` in the faded
+/// style). Descriptions too long for one line wrap onto indented continuation
+/// lines.
+fn push_help_section(
+    lines: &mut Vec<TuiLine<'static>>,
+    title: &str,
+    entries: &[(&str, &str)],
+    content_width: usize,
+    heading_style: Style,
+    cmd_style: Style,
+    desc_style: Style,
+) {
+    lines.push(TuiLine::from(Span::styled(
+        title.to_uppercase(),
+        heading_style,
+    )));
+    let pad = entries
+        .iter()
+        .map(|(cmd, _)| cmd.chars().count())
+        .max()
+        .unwrap_or(0);
+    let desc_width = content_width.saturating_sub(pad + 2).max(4);
+    for (cmd, desc) in entries {
+        if desc.chars().count() <= desc_width {
+            lines.push(TuiLine::from(vec![
+                Span::styled(format!("{cmd:<pad$}  "), cmd_style),
+                Span::styled((*desc).to_string(), desc_style),
+            ]));
+        } else {
+            lines.push(TuiLine::from(Span::styled(
+                format!("{cmd:<pad$}  "),
+                cmd_style,
+            )));
+            for segment in wrap_input_line(desc, desc_width) {
+                lines.push(TuiLine::from(Span::styled(
+                    format!("{}{}", " ".repeat(pad + 2), segment.text),
+                    desc_style,
+                )));
+            }
+        }
+    }
+}
+
+/// The answer buffer rendered as wrapped display lines: every logical line is
+/// word-wrapped to `width` (the box grows downward instead of running past
+/// the border), the first line carries the `"> "` prompt prefix, and a block
+/// cursor marks the wrapped cursor position. Returns the lines and the index
+/// of the cursor's line within them.
+fn answer_lines(
+    input: &super::input::InputArea,
+    width: usize,
+    style: Style,
+) -> (Vec<TuiLine<'static>>, usize) {
+    let mut out: Vec<TuiLine<'static>> = Vec::new();
+    let mut cursor_row = 0;
+    for (i, line) in input.lines().iter().enumerate() {
+        // The first line carries the "> " prefix: it wraps two columns
+        // narrower, and the prefix shifts its char indices by two.
+        let (text, shift) = if i == 0 {
+            (format!("> {line}"), 2)
+        } else {
+            (line.clone(), 0)
+        };
+        let segments = wrap_input_line(&text, width);
+        let target = if i == input.cursor_row() {
+            Some(input.cursor_col() + shift)
+        } else {
+            None
+        };
+        let last = segments.len() - 1;
+        for (k, seg) in segments.iter().enumerate() {
+            let cursor_col = target.and_then(|t| {
+                if t < seg.end || k == last {
+                    Some((t - seg.start.min(t)).min(seg.text.chars().count()))
+                } else {
+                    None
+                }
+            });
+            let mut spans = Vec::new();
+            match cursor_col {
+                None => spans.push(Span::styled(seg.text.clone(), style)),
+                Some(col) => {
+                    let chars: Vec<char> = seg.text.chars().collect();
+                    let before: String = chars.iter().take(col).collect();
+                    let at = chars.get(col).copied().unwrap_or(' ');
+                    let after: String = chars.iter().skip(col + 1).collect();
+                    spans.push(Span::styled(before, style));
+                    spans.push(Span::styled(
+                        at.to_string(),
+                        Style::default().bg(Color::Gray).fg(Color::Black),
+                    ));
+                    spans.push(Span::styled(after, style));
+                    cursor_row = out.len();
+                }
+            }
+            out.push(TuiLine::from(spans));
+        }
+    }
+    (out, cursor_row)
 }
 
 /// Renders the input area. Long logical lines are word-wrapped into display
@@ -676,9 +1250,10 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App) {
         .borders(Borders::ALL)
         .padding(Padding::horizontal(1))
         .title(" Prompt ")
-        // Blue border while the buffer is in plan mode (starts with /plan).
+        // Cyan border (the header's blue) while plan mode is on: the mode
+        // flag stays engaged after the buffer clears, so the border does too.
         .border_style(if app.plan_active() {
-            Style::default().fg(Color::Blue)
+            Style::default().fg(Color::Cyan)
         } else {
             Style::default()
         });
@@ -698,12 +1273,21 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App) {
     frame.set_cursor_position((cursor_x, cursor_y));
 }
 
-/// Renders the status bar (1 row): the status text on the left and the git
-/// summary (when the workspace is a repository) on the right.
+/// Renders the status bar (1 row): the status text on the left; on the
+/// right, the model / reasoning labels (when the agent advertises a model
+/// selector) followed by the git summary (when the workspace is a
+/// repository).
 fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     let mut mode = String::new();
     if app.plan_active() {
         mode.push_str("[plan] ");
+    }
+    // The plan-progress chip stands in for the panel title on terminals too
+    // narrow to dock the panel.
+    if !plan_panel_visible(app, area)
+        && let Some((done, total)) = app.plan_progress()
+    {
+        mode.push_str(&format!("[plan {done}/{total}] "));
     }
     if app.raw_markdown {
         mode.push_str("[raw] ");
@@ -723,21 +1307,29 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
         )
     };
 
-    // The git summary occupies the right edge; the status text gets the rest.
-    let git_spans: Vec<Span<'static>> = app
-        .git
-        .as_ref()
-        .map(super::git::status_spans)
-        .unwrap_or_default();
-    let git_width: u16 = git_spans
+    // The model/reasoning labels and the git summary occupy the right edge
+    // (model first, then git); the status text gets the rest.
+    let mut right_spans = config_spans(app);
+    if !right_spans.is_empty() && app.git.is_some() {
+        // Extra breathing room between the model info and the git summary
+        // (the git spans already carry one leading space: 4 in total).
+        right_spans.push(Span::raw("   "));
+    }
+    right_spans.extend(
+        app.git
+            .as_ref()
+            .map(super::git::status_spans)
+            .unwrap_or_default(),
+    );
+    let right_width: u16 = right_spans
         .iter()
         .map(|s| s.content.chars().count() as u16)
         .sum();
-    let git_width = git_width.min(area.width);
+    let right_width = right_width.min(area.width);
 
-    let left_width = area.width.saturating_sub(git_width);
+    let left_width = area.width.saturating_sub(right_width);
     let left_area = Rect::new(area.x, area.y, left_width, area.height);
-    let git_area = Rect::new(area.x + left_width, area.y, git_width, area.height);
+    let right_area = Rect::new(area.x + left_width, area.y, right_width, area.height);
 
     let paragraph = Paragraph::new(TuiLine::from(Span::styled(
         text,
@@ -746,12 +1338,45 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     .style(Style::default().bg(Color::Black));
     frame.render_widget(paragraph, left_area);
 
-    if git_width > 0 {
+    if right_width > 0 {
         frame.render_widget(
-            Paragraph::new(TuiLine::from(git_spans)).style(Style::default().bg(Color::Black)),
-            git_area,
+            Paragraph::new(TuiLine::from(right_spans)).style(Style::default().bg(Color::Black)),
+            right_area,
         );
     }
+}
+
+/// Longest model label shown in the status bar before truncation.
+const MODEL_LABEL_MAX: usize = 28;
+/// Longest reasoning-level label shown in the status bar before truncation.
+const REASONING_LABEL_MAX: usize = 12;
+
+/// The status-bar model / reasoning labels (rendered left of the git
+/// summary): the selected model (cyan) plus the reasoning level (yellow)
+/// when one other than `off` is selected. Empty when the agent advertises
+/// no model selector.
+fn config_spans(app: &App) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let Some(model) = app
+        .config_option(super::app::MODEL_OPTION_ID)
+        .filter(|o| !o.current_value.is_empty())
+    else {
+        return spans;
+    };
+    spans.push(Span::styled(
+        format!(" {}", ellipsize(&model.current_value, MODEL_LABEL_MAX)),
+        Style::default().fg(Color::Cyan),
+    ));
+    if let Some(level) = app
+        .config_option(super::app::REASONING_OPTION_ID)
+        .filter(|o| !o.current_value.is_empty() && o.current_value != super::app::REASONING_OFF)
+    {
+        spans.push(Span::styled(
+            format!(" {}", ellipsize(&level.current_value, REASONING_LABEL_MAX)),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    spans
 }
 
 #[cfg(test)]
@@ -759,6 +1384,133 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    /// A model + reasoning config-option pair (current: `gpt-5` / `high`).
+    fn config_options() -> Vec<crate::acp::ConfigOption> {
+        serde_json::from_value(serde_json::json!([
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gpt-5",
+                "options": [
+                    { "value": "default-model", "name": "default-model" },
+                    { "value": "gpt-5", "name": "gpt-5" },
+                ],
+            },
+            {
+                "id": "thought_level",
+                "name": "Reasoning Level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                    { "value": "off", "name": "Off" },
+                    { "value": "high", "name": "High" },
+                ],
+            },
+        ]))
+        .expect("fixture parses")
+    }
+
+    #[test]
+    fn status_bar_shows_model_then_reasoning_then_git_on_the_right() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.set_config_options(config_options());
+        app.git = Some(super::super::git::GitSummary {
+            branch: Some("main".to_string()),
+            ..Default::default()
+        });
+        let rows = render_rows(&app, 60, 20);
+        let status = &rows[18];
+        let model = status.find("gpt-5").expect("model missing");
+        let reasoning = status.find("high").expect("reasoning missing");
+        let git = status.find("main").expect("git missing");
+        assert!(model < reasoning, "model must precede reasoning: {status}");
+        assert!(
+            reasoning < git,
+            "model info must precede git info: {status}"
+        );
+        let gap = &status[reasoning + "high".len()..git];
+        assert_eq!(
+            gap, "    ",
+            "model/git info must be 4 spaces apart: {status}"
+        );
+    }
+
+    #[test]
+    fn status_bar_hides_the_off_reasoning_level() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        let mut options = config_options();
+        options[1].current_value = "off".to_string();
+        app.set_config_options(options);
+        let rows = render_rows(&app, 60, 20);
+        let status = &rows[18];
+        assert!(status.contains("gpt-5"), "model missing: {status}");
+        assert!(!status.contains("off"), "off must stay hidden: {status}");
+    }
+
+    #[test]
+    fn status_bar_without_config_options_is_unchanged() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.git = Some(super::super::git::GitSummary {
+            branch: Some("main".to_string()),
+            ..Default::default()
+        });
+        let rows = render_rows(&app, 60, 20);
+        let status = &rows[18];
+        assert!(status.contains("main"), "git missing: {status}");
+    }
+
+    #[test]
+    fn config_selector_modal_lists_the_options_and_the_current_value() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.set_config_options(config_options());
+        let option = app.config_option("model").unwrap().clone();
+        app.open_config_selector(option);
+        let rows = render_rows(&app, 60, 20);
+        let joined = rows.join("\n");
+        assert!(joined.contains("Model"), "title missing: {rows:?}");
+        assert!(
+            joined.contains("default-model"),
+            "options missing: {rows:?}"
+        );
+        assert!(joined.contains("gpt-5"), "options missing: {rows:?}");
+        assert!(
+            joined.contains("(current)"),
+            "current marker missing: {rows:?}"
+        );
+        assert!(joined.contains("Enter confirm"), "hint missing: {rows:?}");
+    }
+
+    #[test]
+    fn help_popup_lists_commands_and_keys() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.open_help();
+        let rows = render_rows(&app, 60, 20);
+        let joined = rows.join("\n");
+        assert!(joined.contains("COMMANDS"), "heading missing: {rows:?}");
+        assert!(joined.contains("/resume"), "command missing: {rows:?}");
+        assert!(joined.contains("/forget"), "command missing: {rows:?}");
+        assert!(joined.contains("KEYS"), "heading missing: {rows:?}");
+        assert!(joined.contains("Enter"), "key missing: {rows:?}");
+    }
+
+    #[test]
+    fn help_popup_scrolls_to_reach_the_hint() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.open_help();
+        // An over-large offset clamps to the bottom of the content.
+        app.help_scroll = usize::MAX;
+        let rows = render_rows(&app, 60, 20);
+        let joined = rows.join("\n");
+        assert!(joined.contains("Esc close"), "hint missing: {rows:?}");
+        assert!(
+            !joined.contains("COMMANDS"),
+            "top should scroll out of view: {rows:?}"
+        );
+    }
 
     /// Renders `app` into a fixed-size buffer and returns it as text rows.
     fn render_rows(app: &App, width: u16, height: u16) -> Vec<String> {
@@ -804,6 +1556,158 @@ mod tests {
         );
     }
 
+    /// An app with a three-entry working plan (one done, one in progress).
+    fn app_with_plan() -> App {
+        use crate::acp::PlanEntry;
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.note_user_message("do the thing");
+        app.plan = Some(vec![
+            PlanEntry {
+                content: "Understand the layout".into(),
+                status: "completed".into(),
+            },
+            PlanEntry {
+                content: "Add the plan panel".into(),
+                status: "in_progress".into(),
+            },
+            PlanEntry {
+                content: "Write the tests".into(),
+                status: "pending".into(),
+            },
+        ]);
+        app
+    }
+
+    #[test]
+    fn plan_panel_shows_entries_with_status_markers() {
+        let app = app_with_plan();
+        let rows = render_rows(&app, 110, 24);
+        let joined = rows.join("\n");
+        assert!(
+            joined.contains("Plan (1/3)"),
+            "panel title missing: {rows:?}"
+        );
+        assert!(
+            joined.contains("✓ Understand the layout"),
+            "completed entry missing: {rows:?}"
+        );
+        assert!(
+            joined.contains("◐ Add the plan panel"),
+            "in-progress entry missing: {rows:?}"
+        );
+        assert!(
+            joined.contains("○ Write the tests"),
+            "pending entry missing: {rows:?}"
+        );
+        // The chat still renders alongside the panel.
+        assert!(joined.contains("do the thing"), "chat missing: {rows:?}");
+        // The entries keep a one-column margin inside the border: the row
+        // below the title border is blank, and the first entry sits one
+        // space clear of the left border.
+        let title_row = rows
+            .iter()
+            .position(|r| r.contains("Plan (1/3)"))
+            .expect("title row");
+        let below = &rows[title_row + 1];
+        assert!(
+            !below.contains('✓') && !below.contains('◐') && !below.contains('○'),
+            "row below the title border must be blank padding: {below:?}"
+        );
+        assert!(
+            rows[title_row + 2].contains("│ ✓"),
+            "first entry must sit one column clear of the border: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn plan_panel_hidden_on_narrow_terminals_shows_the_chip() {
+        let app = app_with_plan();
+        let rows = render_rows(&app, 80, 24);
+        let joined = rows.join("\n");
+        assert!(!joined.contains("Plan ("), "panel must be hidden: {rows:?}");
+        assert!(
+            joined.contains("[plan 1/3]"),
+            "progress chip missing from the status bar: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn plan_panel_sits_one_column_clear_of_the_chat() {
+        let app = app_with_plan();
+        let area = Rect::new(0, 0, 110, 24);
+        let layout = screen_layout(&app, None, framed_area(area));
+        let chat = layout[2];
+        let panel = layout[4];
+        assert_eq!(
+            chat.x + chat.width + PLAN_PANEL_GAP,
+            panel.x,
+            "chat must stop one column short of the plan border"
+        );
+        assert_eq!(panel.width, PLAN_PANEL_WIDTH);
+    }
+
+    #[test]
+    fn minimizing_the_plan_collapses_it_to_a_tab() {
+        let mut app = app_with_plan();
+        app.toggle_plan_panel();
+        let rows = render_rows(&app, 110, 24);
+        let joined = rows.join("\n");
+        assert!(
+            !joined.contains("Plan ("),
+            "panel must stay collapsed: {rows:?}"
+        );
+        assert!(joined.contains('▸'), "tab handle missing: {rows:?}");
+        assert!(
+            joined.contains("[plan 1/3]"),
+            "progress chip missing from the status bar: {rows:?}"
+        );
+        let area = Rect::new(0, 0, 110, 24);
+        let layout = screen_layout(&app, None, framed_area(area));
+        assert_eq!(layout[4].width, PLAN_TAB_WIDTH);
+        // The minimized tab keeps the same one-column gap as the panel.
+        let chat = layout[2];
+        assert_eq!(
+            chat.x + chat.width + PLAN_PANEL_GAP,
+            layout[4].x,
+            "chat must stop one column short of the tab"
+        );
+    }
+
+    #[test]
+    fn plan_toggle_clicks_hit_the_title_row_and_the_tab() {
+        let mut app = app_with_plan();
+        let area = Rect::new(0, 0, 110, 24);
+        let framed = framed_area(area);
+        let panel = screen_layout(&app, None, framed)[4];
+        // The panel's title row minimizes it; the entries do not.
+        assert!(plan_toggle_at(&app, None, area, panel.y, panel.x + 2));
+        assert!(!plan_toggle_at(&app, None, area, panel.y + 2, panel.x + 2));
+        // Once minimized, the tab is a hit anywhere.
+        app.toggle_plan_panel();
+        let tab = screen_layout(&app, None, framed)[4];
+        assert!(plan_toggle_at(&app, None, area, tab.y, tab.x));
+        assert!(plan_toggle_at(
+            &app,
+            None,
+            area,
+            tab.y + tab.height - 1,
+            tab.x
+        ));
+        assert!(!plan_toggle_at(&app, None, area, tab.y, tab.x + tab.width));
+        // No plan: no hits.
+        let bare = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        assert!(!plan_toggle_at(&bare, None, area, panel.y, panel.x + 2));
+    }
+
+    #[test]
+    fn no_plan_panel_and_no_chip_without_a_plan() {
+        let app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        let rows = render_rows(&app, 110, 24);
+        let joined = rows.join("\n");
+        assert!(!joined.contains("Plan ("), "panel must be absent: {rows:?}");
+        assert!(!joined.contains("[plan "), "chip must be absent: {rows:?}");
+    }
+
     #[test]
     fn prompt_overlay_shows_question_and_choices() {
         let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
@@ -845,6 +1749,178 @@ mod tests {
         let joined = rows.join("\n");
         assert!(joined.contains("Continue?"), "question missing: {rows:?}");
         assert!(joined.contains("> yes"), "answer missing: {rows:?}");
+    }
+
+    #[test]
+    fn prompt_overlay_diff_over_chat_covers_every_modal_cell() {
+        // Frame 1: dense chat log only (no modal).
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.note_user_message("XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX");
+        for _ in 0..12 {
+            app.handle_event(&crate::acp::PromptEvent::MessageChunk {
+                text: "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\n".into(),
+            });
+        }
+        let before = render_buffer(&app, 60, 20);
+        // Frame 2: the modal appears over the same chat log.
+        app.present_prompt(
+            1,
+            crate::mcp::tools::PromptRequest {
+                tool: ToolName::UserPrompt,
+                prompt: "Continue?".to_string(),
+                options: Vec::new(),
+                allow_freeform: false,
+            },
+        );
+        let after = render_buffer(&app, 60, 20);
+        // The diff the terminal receives between the two frames must rewrite
+        // every modal cell: no chat glyph may survive, and every cell must
+        // carry the modal background (the answer cursor excepted).
+        let updates = before.diff(&after);
+        let modal = user_prompt_modal_rect(60, 20);
+        let bg = Color::Rgb(24, 24, 24);
+        for gy in modal.top()..modal.bottom() {
+            for gx in modal.left()..modal.right() {
+                let cell = updates
+                    .iter()
+                    .find(|(ux, uy, _)| *ux == gx && *uy == gy)
+                    .map(|(_, _, cell)| cell)
+                    .unwrap_or_else(|| {
+                        panic!("modal cell ({gx},{gy}) missing from the frame diff")
+                    });
+                assert_ne!(
+                    cell.symbol(),
+                    "X",
+                    "chat glyph leaks through the modal diff at ({gx},{gy}): {cell:?}"
+                );
+                assert!(
+                    cell.style().bg == Some(bg) || cell.style().bg == Some(Color::Gray),
+                    "modal cell ({gx},{gy}) has wrong bg in diff: {cell:?}"
+                );
+            }
+        }
+    }
+
+    /// The modal rect `render_prompt_overlay` computes for a 60x20 terminal
+    /// with a five-content-line modal (prompt, blank, answer, blank, hint).
+    fn user_prompt_modal_rect(width: u16, height: u16) -> Rect {
+        let area = framed_area(Rect::new(0, 0, width, height));
+        let w = area.width.saturating_sub(6).clamp(12, 72);
+        let h: u16 = 5 + 2;
+        Rect::new(
+            area.x + area.width.saturating_sub(w) / 2,
+            area.y + area.height.saturating_sub(h) / 2,
+            w,
+            h,
+        )
+    }
+
+    /// An app with dense chat content filling the viewport plus a
+    /// `user_prompt` modal.
+    fn chat_plus_prompt_app() -> App {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.note_user_message("XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX");
+        for _ in 0..12 {
+            app.handle_event(&crate::acp::PromptEvent::MessageChunk {
+                text: "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\n".into(),
+            });
+        }
+        app.present_prompt(
+            1,
+            crate::mcp::tools::PromptRequest {
+                tool: ToolName::UserPrompt,
+                prompt: "Continue?".to_string(),
+                options: Vec::new(),
+                allow_freeform: false,
+            },
+        );
+        app
+    }
+
+    #[test]
+    fn prompt_overlay_background_masks_chat_log() {
+        let app = chat_plus_prompt_app();
+        let buffer = render_buffer(&app, 60, 20);
+        let modal = user_prompt_modal_rect(60, 20);
+        let bg = Color::Rgb(24, 24, 24);
+        for gy in modal.top()..modal.bottom() {
+            for gx in modal.left()..modal.right() {
+                let cell = buffer.cell((gx, gy)).expect("cell in buffer");
+                assert_ne!(
+                    cell.symbol(),
+                    "X",
+                    "chat glyph leaks through the modal at ({gx},{gy}): {cell:?}"
+                );
+                // The answer cursor cell intentionally carries a Gray bg.
+                assert!(
+                    cell.style().bg == Some(bg) || cell.style().bg == Some(Color::Gray),
+                    "modal cell ({gx},{gy}) missing bg: {cell:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prompt_overlay_wraps_long_answers_within_the_border() {
+        let mut app = chat_plus_prompt_app();
+        app.prompt
+            .as_mut()
+            .unwrap()
+            .input
+            .insert_str(&"alpha beta gamma delta epsilon zeta ".repeat(5));
+        let rows = render_rows(&app, 60, 20);
+        let joined = rows.join("\n");
+        // The long answer wraps across several display lines instead of
+        // running past the border (where it would be cut off).
+        assert!(
+            joined.matches("alpha").count() >= 2,
+            "long answer did not wrap: {rows:?}"
+        );
+        assert!(joined.contains("zeta"), "answer text lost: {rows:?}");
+    }
+
+    #[test]
+    fn prompt_overlay_scrolls_to_keep_the_cursor_visible() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.present_prompt(
+            1,
+            crate::mcp::tools::PromptRequest {
+                tool: ToolName::UserPrompt,
+                prompt: "Question?".to_string(),
+                options: Vec::new(),
+                allow_freeform: false,
+            },
+        );
+        // Far more text than fits: the box fills up and scrolls, keeping the
+        // cursor's line inside the modal.
+        app.prompt
+            .as_mut()
+            .unwrap()
+            .input
+            .insert_str(&"fill text ".repeat(150));
+        let rows = render_rows(&app, 60, 20);
+        let joined = rows.join("\n");
+        assert!(
+            !joined.contains("Enter submit"),
+            "hint should have scrolled out of the full box: {rows:?}"
+        );
+        let buffer = render_buffer(&app, 60, 20);
+        let mut cursor = None;
+        for y in 0..20 {
+            for x in 0..60 {
+                if let Some(cell) = buffer.cell((x, y))
+                    && cell.style().bg == Some(Color::Gray)
+                {
+                    cursor = Some((x, y));
+                }
+            }
+        }
+        let (cx, cy) = cursor.expect("answer cursor missing from the buffer");
+        // The cursor sits inside the framed area, on a visible line.
+        assert!(
+            (1..19).contains(&cy) && (1..59).contains(&cx),
+            "cursor escaped the modal at ({cx},{cy})"
+        );
     }
 
     #[test]
@@ -955,6 +2031,75 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("[queued"))
         );
+    }
+
+    #[test]
+    fn pending_dock_shows_queued_messages_faded_above_the_input() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.begin_turn();
+        app.queue_message("first queued".into());
+        app.queue_message("second queued".into());
+        let rows = render_rows(&app, 60, 20);
+        let joined = rows.join("\n");
+        assert!(
+            joined.contains("» first queued"),
+            "first queued message missing: {rows:?}"
+        );
+        assert!(
+            joined.contains("» second queued"),
+            "second queued message missing: {rows:?}"
+        );
+        // The dock sits directly above the blank row and the input box.
+        let area = Rect::new(0, 0, 60, 20);
+        let layout = screen_layout(&app, None, framed_area(area));
+        let dock = layout[6];
+        assert_eq!(dock.height, 2);
+        // The queued rows render inside the dock rect, not the chat viewport.
+        let first_dock_row = &rows[dock.y as usize];
+        assert!(
+            first_dock_row.contains("» first queued"),
+            "dock row missing its message: {rows:?}"
+        );
+        // Clearing the queue removes the dock (and the status-bar chip).
+        app.clear_queue();
+        let rows = render_rows(&app, 60, 20);
+        let joined = rows.join("\n");
+        assert!(
+            !joined.contains("» first queued"),
+            "dock must be gone: {rows:?}"
+        );
+        assert!(!joined.contains("[queued"), "chip must be gone: {rows:?}");
+    }
+
+    #[test]
+    fn pending_dock_collapses_the_overflow_into_a_summary() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.begin_turn();
+        for i in 0..6 {
+            app.queue_message(format!("msg {i}"));
+        }
+        let rows = render_rows(&app, 60, 20);
+        let joined = rows.join("\n");
+        assert!(
+            joined.contains("» msg 3"),
+            "the last visible entry missing: {rows:?}"
+        );
+        assert!(
+            !joined.contains("» msg 4"),
+            "overflow entry must be collapsed: {rows:?}"
+        );
+        assert!(
+            joined.contains("+2 more queued"),
+            "overflow summary missing: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn ellipsize_truncates_with_an_ellipsis() {
+        assert_eq!(ellipsize("hello", 10), "hello");
+        assert_eq!(ellipsize("hello", 5), "hello");
+        assert_eq!(ellipsize("hello", 4), "hel…");
+        assert_eq!(ellipsize("hello", 1), "…");
     }
 
     #[test]

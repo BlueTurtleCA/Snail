@@ -128,7 +128,8 @@ async fn real_terrapin_file_and_command_round_trip() {
     let session = client
         .new_session(workspace.to_string_lossy().as_ref())
         .await
-        .expect("session/new failed");
+        .expect("session/new failed")
+        .session_id;
 
     let prompt = "Using your filesystem and terminal tools (do NOT fall back to local file/process access), do the following and report what you did:\n1) Write the exact text \"hello from smoke test\" into a file named smoke-note.txt in the current working directory.\n2) Run the command `echo hello-from-smoke` (use whatever command line the environment actually requires).\n3) Read smoke-note.txt back and report its exact content.\nBe concise.";
 

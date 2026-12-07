@@ -62,7 +62,7 @@ async fn transport_handles_split_lines() {
         .expect("new_session timed out")
         .expect("new_session failed");
 
-    assert_eq!(sid, "sess-split");
+    assert_eq!(sid.session_id, "sess-split");
     agent.abort();
 }
 
@@ -107,8 +107,8 @@ async fn transport_correlates_concurrent_requests_out_of_order() {
     .await
     .expect("concurrent new_session timed out");
 
-    assert_eq!(s1.unwrap(), "sess-1");
-    assert_eq!(s2.unwrap(), "sess-2");
+    assert_eq!(s1.unwrap().session_id, "sess-1");
+    assert_eq!(s2.unwrap().session_id, "sess-2");
     agent.abort();
 }
 

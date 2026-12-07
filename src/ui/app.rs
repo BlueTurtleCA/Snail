@@ -10,13 +10,23 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use crate::acp::{PromptEvent, UsageCost};
+use crate::acp::{ConfigOption, ConfigSelectOption, PlanEntry, PromptEvent, UsageCost};
 use crate::mcp::tools::{PromptAnswer, PromptRequest, ToolName};
 
 use super::header::HeaderInfo;
 use super::input::InputArea;
 use super::timeline::Timeline;
 use super::viewport::{Line, StreamKind, Viewport};
+
+/// The id of the agent's model selector config option (the ACP `model`
+/// category).
+pub const MODEL_OPTION_ID: &str = "model";
+/// The id of the agent's reasoning-level selector config option (the ACP
+/// `thought_level` category).
+pub const REASONING_OPTION_ID: &str = "thought_level";
+/// The reasoning-level value that means "no extended reasoning" (agents that
+/// offer the selector advertise it; the status bar hides it).
+pub const REASONING_OFF: &str = "off";
 
 /// What a slash command maps to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +41,12 @@ pub enum SlashCommand {
     Forget(Option<String>),
     /// `/forget all` — drop every session recorded for the current workspace.
     ForgetAll,
+    /// `/model [name]` — pick the session's model (no arg: open the
+    /// selector overlay).
+    Model(Option<String>),
+    /// `/reason [level]` — pick the reasoning level (no arg: open the
+    /// selector overlay).
+    Reasoning(Option<String>),
     /// An unknown command (kept for error reporting).
     Unknown(String),
 }
@@ -38,7 +54,8 @@ pub enum SlashCommand {
 /// What the TUI should do after a slash command decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashAction {
-    /// No side effect needed (the app already printed help/status).
+    /// No side effect needed (the app already opened the help popup or
+    /// printed status).
     None,
     /// Quit the TUI.
     Quit,
@@ -51,6 +68,13 @@ pub enum SlashAction {
     ForgetSession(Option<String>),
     /// Forget every session recorded for the current workspace.
     ForgetAllSessions,
+    /// Set the model config option directly (the argument was validated
+    /// against the advertised options). The caller applies it via
+    /// `session/set_config_option` and chains into the reasoning selector.
+    SelectModel(String),
+    /// Set the reasoning-level config option directly (the argument was
+    /// validated against the advertised options).
+    SelectReasoning(String),
 }
 
 /// Parses a slash command from raw input text. Returns `None` for ordinary
@@ -81,6 +105,16 @@ pub fn parse_slash(text: &str) -> Option<SlashCommand> {
         }),
         "forget" if arg.eq_ignore_ascii_case("all") => SlashCommand::ForgetAll,
         "forget" => SlashCommand::Forget(if arg.is_empty() {
+            None
+        } else {
+            Some(arg.to_string())
+        }),
+        "model" => SlashCommand::Model(if arg.is_empty() {
+            None
+        } else {
+            Some(arg.to_string())
+        }),
+        "reason" | "reasoning" => SlashCommand::Reasoning(if arg.is_empty() {
             None
         } else {
             Some(arg.to_string())
@@ -120,17 +154,6 @@ impl PromptOverlay {
     /// `user_prompt`; for choices, only while freeform is active).
     pub fn accepts_text(&self) -> bool {
         matches!(self.request.tool, ToolName::UserPrompt) || self.freeform_active
-    }
-
-    /// The answer buffer's cursor column for rendering, or `None` when the
-    /// cursor is not on the first line (the modal renders single-line
-    /// editing).
-    pub fn input_cursor_col(&self) -> Option<usize> {
-        if self.input.cursor_row() == 0 {
-            Some(self.input.cursor_col())
-        } else {
-            None
-        }
     }
 
     /// Moves the choice cursor up (wrapping). No-op while typing text.
@@ -197,6 +220,61 @@ impl PromptOverlay {
     }
 }
 
+/// The open model / reasoning-level selector (`/model`, `/reason`): one
+/// advertised `select`-type config option being chosen from its values. The
+/// TUI applies the confirmed value via `session/set_config_option`.
+#[derive(Debug, Clone)]
+pub struct ConfigSelector {
+    /// The config option being edited.
+    pub option: ConfigOption,
+    /// The highlighted value index (starts on the current value).
+    pub cursor: usize,
+}
+
+impl ConfigSelector {
+    /// Opens a selector for `option` (the cursor starts on the current
+    /// value).
+    pub fn open(option: ConfigOption) -> Self {
+        let cursor = option
+            .options
+            .iter()
+            .position(|o| o.value == option.current_value)
+            .unwrap_or(0);
+        Self { option, cursor }
+    }
+
+    /// Moves the cursor up (wrapping).
+    pub fn move_up(&mut self) {
+        if self.option.options.is_empty() {
+            return;
+        }
+        let count = self.option.options.len();
+        self.cursor = (self.cursor + count - 1) % count;
+    }
+
+    /// Moves the cursor down (wrapping).
+    pub fn move_down(&mut self) {
+        if self.option.options.is_empty() {
+            return;
+        }
+        self.cursor = (self.cursor + 1) % self.option.options.len();
+    }
+
+    /// Highlights the 1-based digit's value. No-op for digits past the
+    /// option list.
+    pub fn select_digit(&mut self, digit: u8) {
+        let index = usize::from(digit) - 1;
+        if index < self.option.options.len() {
+            self.cursor = index;
+        }
+    }
+
+    /// The highlighted value (when the option has any).
+    pub fn selected(&self) -> Option<&ConfigSelectOption> {
+        self.option.options.get(self.cursor)
+    }
+}
+
 /// The TUI's UI state.
 #[derive(Debug, Clone)]
 pub struct App {
@@ -226,9 +304,23 @@ pub struct App {
     /// the first prompt, and back after `/new`.
     pub welcome: bool,
     /// Whether the agent advertises the mid-turn steering extension (set from
-    /// the `initialize` result's `_meta.steering`). Ctrl+Enter steers only
-    /// when this is true; otherwise it falls back to the queue.
+    /// the `initialize` result's `_meta.steering`). Ctrl+Enter / Ctrl+S steer
+    /// only when this is true; otherwise Ctrl+Enter falls back to the queue.
     pub steering_supported: bool,
+    /// The agent's current working plan (the latest `plan` notification's
+    /// full-replacement entry list), shown in the docked plan panel. `None`
+    /// until the agent publishes a plan; cleared by `reset_conversation`.
+    pub plan: Option<Vec<PlanEntry>>,
+    /// Whether plan mode is on: set when a `/plan ...` prompt is submitted
+    /// (mirroring the client-side tool sandbox), cleared by `/exit-plan`
+    /// (bare or prefixed with a prompt). Unlike the input-buffer prefix, this persists after the
+    /// buffer is cleared, so the `[plan]` indicator and the blue input border
+    /// stay on for the whole plan-mode session.
+    pub plan_mode: bool,
+    /// Whether the docked plan panel is minimized: the panel collapses into
+    /// a one-column tab on the right edge (restored by clicking the tab or
+    /// pressing Ctrl+T). Cleared by `reset_conversation`.
+    pub plan_minimized: bool,
     /// The messages shown in the viewport.
     pub viewport: Viewport,
     /// The recent tool calls.
@@ -271,6 +363,20 @@ pub struct App {
     /// `user_prompt` / `multiple_choice`). Set by the TUI from the prompt
     /// hub; the overlay owns the keyboard while it is `Some`.
     pub prompt: Option<PromptOverlay>,
+    /// The session's advertised config options (the agent's `configOptions`
+    /// from `session/new` / `session/load` / `session/set_config_option`):
+    /// the model and reasoning-level selectors.
+    pub config_options: Vec<ConfigOption>,
+    /// The open model / reasoning selector (`/model`, `/reason`). The
+    /// selector owns the keyboard while it is `Some`.
+    pub config_selector: Option<ConfigSelector>,
+    /// Whether the `/help` popup is showing. The popup owns the keyboard
+    /// while it is `true`.
+    pub help_open: bool,
+    /// The help popup's scroll offset (clamped to the content at render
+    /// time; arrow keys adjust it when the content is taller than the
+    /// terminal).
+    pub help_scroll: usize,
 }
 
 impl App {
@@ -292,6 +398,9 @@ impl App {
             thoughts_collapsed,
             raw_markdown: false,
             steering_supported: false,
+            plan: None,
+            plan_mode: false,
+            plan_minimized: false,
             welcome: true,
             viewport: Viewport::new(500),
             timeline: Timeline::new(timeline_limit),
@@ -308,6 +417,10 @@ impl App {
             thought_started_at: None,
             replaying: false,
             prompt: None,
+            config_options: Vec::new(),
+            config_selector: None,
+            help_open: false,
+            help_scroll: 0,
         }
     }
 
@@ -351,6 +464,39 @@ impl App {
         self.session_id = Some(session_id.to_string());
     }
 
+    /// Replaces the advertised config options (from a session response:
+    /// `session/new`, `session/load` or `session/set_config_option`).
+    pub fn set_config_options(&mut self, options: Vec<ConfigOption>) {
+        self.config_options = options;
+    }
+
+    /// The advertised config option with the given id, when present.
+    pub fn config_option(&self, id: &str) -> Option<&ConfigOption> {
+        ConfigOption::find(&self.config_options, id)
+    }
+
+    /// Opens the selector overlay for a config option (the cursor starts on
+    /// the current value).
+    pub fn open_config_selector(&mut self, option: ConfigOption) {
+        self.config_selector = Some(ConfigSelector::open(option));
+    }
+
+    /// Closes the selector overlay (a cancel: nothing is applied).
+    pub fn close_config_selector(&mut self) {
+        self.config_selector = None;
+    }
+
+    /// `/help`: opens the help popup (the scroll resets to the top).
+    pub fn open_help(&mut self) {
+        self.help_open = true;
+        self.help_scroll = 0;
+    }
+
+    /// Closes the help popup.
+    pub fn close_help(&mut self) {
+        self.help_open = false;
+    }
+
     /// Clears the viewport, timeline and banners for a fresh session.
     pub fn reset_conversation(&mut self) {
         let limit = self.timeline.limit();
@@ -361,6 +507,8 @@ impl App {
         self.timeline = Timeline::new(limit);
         self.usage = None;
         self.cost = None;
+        self.plan = None;
+        self.plan_minimized = false;
         self.error = None;
         self.last_stop_reason = None;
         self.turning = false;
@@ -414,11 +562,24 @@ impl App {
         Some(text)
     }
 
-    /// Whether the input buffer is in plan mode: it starts (after any
-    /// whitespace) with `/plan`. Drives the `[plan]` indicator, the blue
-    /// input border, and the tool sandbox for the submitted prompt.
+    /// Whether plan mode is active: the mode flag is on (a `/plan ...`
+    /// prompt has been submitted and the sandbox is engaged), or the input
+    /// buffer itself starts (after any whitespace) with `/plan` (the live
+    /// typing preview). Drives the `[plan]` indicator, the cyan input border
+    /// and the tool sandbox for the submitted prompt.
     pub fn plan_active(&self) -> bool {
-        Self::is_plan_prompt(&self.input.text())
+        self.plan_mode || Self::is_plan_prompt(&self.input.text())
+    }
+
+    /// The agent's working-plan progress as `(completed, total)`, when a
+    /// plan is active.
+    pub fn plan_progress(&self) -> Option<(usize, usize)> {
+        let entries = self.plan.as_ref()?;
+        let done = entries
+            .iter()
+            .filter(|e| e.status.eq_ignore_ascii_case("completed"))
+            .count();
+        Some((done, entries.len()))
     }
 
     /// Whether a prompt text is a plan prompt (starts with `/plan`). Shared
@@ -428,10 +589,18 @@ impl App {
         text.trim_start().starts_with("/plan")
     }
 
+    /// Ctrl+T: minimizes the docked plan panel (collapsing it into the
+    /// right-edge tab) or restores it.
+    pub fn toggle_plan_panel(&mut self) {
+        self.plan_minimized = !self.plan_minimized;
+    }
+
     /// Ctrl+P: cycles the plan prefix on the input buffer —
     /// none → `/plan ` → `/exit-plan ` → none. Existing text is preserved
     /// (the `/plan` prefix is swapped for `/exit-plan`); the cursor lands at
-    /// the end of the buffer either way.
+    /// the end of the buffer either way. While plan mode is on (the mode flag
+    /// set, buffer empty), the first press seeds the `/exit-plan ` prefix so
+    /// one Enter leaves plan mode.
     pub fn toggle_plan_prefix(&mut self) {
         let text = self.input.text();
         let trimmed = text.trim_start();
@@ -441,6 +610,9 @@ impl App {
         } else if let Some(stripped) = trimmed.strip_prefix("/plan") {
             // In plan: swap the prefix for `/exit-plan`.
             format!("/exit-plan {}", stripped.trim_start())
+        } else if trimmed.is_empty() && self.plan_mode {
+            // Plan mode is on but the buffer is empty: seed the exit prefix.
+            "/exit-plan ".to_string()
         } else {
             // Not in plan: add the prefix.
             format!("/plan {trimmed}")
@@ -453,10 +625,7 @@ impl App {
     pub fn slash_action(&mut self, command: &SlashCommand) -> SlashAction {
         match command {
             SlashCommand::Help => {
-                self.push_line(Line::System {
-                    text: "help: /new  /resume [id]  /forget <id|all>  /status  /help  /quit|/exit  /exit-plan\nkeys: Enter submit (queues while working; /help, /status and /quit still run) - Ctrl+Enter steer while working - Shift+Enter newline - Esc/Ctrl+C cancel - Ctrl+Q clear queue - Ctrl+P cycle /plan - /exit-plan prefix - Ctrl+G raw markdown - wheel or PageUp/PageDown scroll - Ctrl+Home/End jump - Tab toggle thinking - click a chevron to expand/collapse".to_string(),
-                    error: false,
-                });
+                self.open_help();
                 SlashAction::None
             }
             SlashCommand::Status => {
@@ -467,6 +636,18 @@ impl App {
                 if let Some(cost) = &self.cost {
                     usage.push_str(" | ");
                     usage.push_str(&super::header::format_cost(cost));
+                }
+                if let Some(model) = self
+                    .config_option(MODEL_OPTION_ID)
+                    .filter(|o| !o.current_value.is_empty())
+                {
+                    usage.push_str(&format!(" | model {}", model.current_value));
+                    if let Some(level) = self
+                        .config_option(REASONING_OPTION_ID)
+                        .filter(|o| !o.current_value.is_empty() && o.current_value != REASONING_OFF)
+                    {
+                        usage.push_str(&format!(" | reasoning {}", level.current_value));
+                    }
                 }
                 let session = self.session_id.as_deref().unwrap_or("(none)");
                 self.push_line(Line::System {
@@ -485,11 +666,77 @@ impl App {
             SlashCommand::Resume(id) => SlashAction::ResumeSession(id.clone()),
             SlashCommand::Forget(id) => SlashAction::ForgetSession(id.clone()),
             SlashCommand::ForgetAll => SlashAction::ForgetAllSessions,
+            SlashCommand::Model(name) => self.model_action(name.as_deref()),
+            SlashCommand::Reasoning(level) => self.reasoning_action(level.as_deref()),
             SlashCommand::Unknown(name) => {
                 self.push_line(Line::System {
                     text: format!("unknown command /{name} - try /help"),
                     error: true,
                 });
+                SlashAction::None
+            }
+        }
+    }
+
+    /// `/model [name]`: without a name, opens the selector overlay; with
+    /// one, validates it against the advertised model options and returns
+    /// the direct-set action. Reports (and does nothing) when the agent
+    /// advertises no model selector.
+    fn model_action(&mut self, name: Option<&str>) -> SlashAction {
+        let Some(option) = self.config_option(MODEL_OPTION_ID) else {
+            self.push_line(Line::System {
+                text: "the agent offers no model selection".to_string(),
+                error: true,
+            });
+            return SlashAction::None;
+        };
+        match name {
+            Some(name) if option.options.iter().any(|o| o.value == name) => {
+                SlashAction::SelectModel(name.to_string())
+            }
+            Some(name) => {
+                let valid: Vec<&str> = option.options.iter().map(|o| o.value.as_str()).collect();
+                self.push_line(Line::System {
+                    text: format!("unknown model '{name}' - available: {}", valid.join(", ")),
+                    error: true,
+                });
+                SlashAction::None
+            }
+            None => {
+                self.open_config_selector(option.clone());
+                SlashAction::None
+            }
+        }
+    }
+
+    /// `/reason [level]`: the reasoning-level twin of [`model_action`]
+    /// (the agent advertises the selector only when reasoning levels are
+    /// configured).
+    fn reasoning_action(&mut self, level: Option<&str>) -> SlashAction {
+        let Some(option) = self.config_option(REASONING_OPTION_ID) else {
+            self.push_line(Line::System {
+                text: "the agent offers no reasoning-level selection".to_string(),
+                error: true,
+            });
+            return SlashAction::None;
+        };
+        match level {
+            Some(level) if option.options.iter().any(|o| o.value == level) => {
+                SlashAction::SelectReasoning(level.to_string())
+            }
+            Some(level) => {
+                let valid: Vec<&str> = option.options.iter().map(|o| o.value.as_str()).collect();
+                self.push_line(Line::System {
+                    text: format!(
+                        "unknown reasoning level '{level}' - available: {}",
+                        valid.join(", ")
+                    ),
+                    error: true,
+                });
+                SlashAction::None
+            }
+            None => {
+                self.open_config_selector(option.clone());
                 SlashAction::None
             }
         }
@@ -604,9 +851,15 @@ impl App {
                 self.status = "error".to_string();
                 self.error = Some(message.clone());
             }
-            PromptEvent::Raw { .. }
-            | PromptEvent::Plan { .. }
-            | PromptEvent::CompactionUpdate { .. } => {}
+            PromptEvent::Plan { entries, .. } => {
+                // The plan notification is a full replacement list: the newest
+                // one wins. An empty (malformed) payload is ignored so a bad
+                // update cannot blank a good plan.
+                if !entries.is_empty() {
+                    self.plan = Some(entries.clone());
+                }
+            }
+            PromptEvent::Raw { .. } | PromptEvent::CompactionUpdate { .. } => {}
         }
     }
 
@@ -694,6 +947,12 @@ impl App {
     /// bar).
     pub fn queued_len(&self) -> usize {
         self.queue.len()
+    }
+
+    /// The queued messages in delivery order (the pending dock renders them
+    /// faded above the input until the turn ends and they are delivered).
+    pub fn queued_messages(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
+        self.queue.iter().map(String::as_str)
     }
 
     /// Clears the queue, returning how many messages were dropped.
@@ -987,6 +1246,19 @@ mod tests {
     }
 
     #[test]
+    fn queued_messages_iterate_in_delivery_order() {
+        let mut app = app();
+        app.begin_turn();
+        app.queue_message("first".into());
+        app.queue_message("second".into());
+        // The pending dock renders them in delivery order.
+        let queued: Vec<&str> = app.queued_messages().collect();
+        assert_eq!(queued, vec!["first", "second"]);
+        app.clear_queue();
+        assert_eq!(app.queued_messages().count(), 0);
+    }
+
+    #[test]
     fn cancelled_turn_keeps_the_queue_without_auto_sending() {
         let mut app = app();
         app.begin_turn();
@@ -1048,6 +1320,77 @@ mod tests {
         let mut mid = App::new(PathBuf::from("/ws"), true, true, 20);
         mid.input.insert_str("ask /plan about it");
         assert!(!mid.plan_active());
+    }
+
+    #[test]
+    fn plan_mode_flag_persists_after_the_buffer_clears() {
+        let mut app = app();
+        // A submitted `/plan ...` prompt sets the mode flag (the TUI mirrors
+        // the sandbox switch); the indicator stays on once the buffer clears.
+        app.plan_mode = true;
+        app.input.insert_str("/plan design a thing");
+        app.input.clear();
+        assert!(app.plan_active());
+        // The bare `/exit-plan` clears it.
+        app.plan_mode = false;
+        assert!(!app.plan_active());
+    }
+
+    #[test]
+    fn toggle_plan_prefix_seeds_exit_when_mode_is_on() {
+        let mut app = app();
+        app.plan_mode = true;
+        // Buffer empty, mode on: the first press seeds the exit prefix.
+        app.toggle_plan_prefix();
+        assert_eq!(app.input.text(), "/exit-plan ");
+        // One more press drops it again.
+        app.toggle_plan_prefix();
+        assert_eq!(app.input.text(), "");
+    }
+
+    #[test]
+    fn plan_events_replace_the_whole_plan() {
+        let mut app = app();
+        assert_eq!(app.plan_progress(), None);
+        app.handle_event(&PromptEvent::Plan {
+            entries: vec![
+                PlanEntry {
+                    content: "a".into(),
+                    status: "completed".into(),
+                },
+                PlanEntry {
+                    content: "b".into(),
+                    status: "in_progress".into(),
+                },
+                PlanEntry {
+                    content: "c".into(),
+                    status: "pending".into(),
+                },
+            ],
+            raw: serde_json::Value::Null,
+        });
+        assert_eq!(app.plan_progress(), Some((1, 3)));
+        // A later update replaces the list wholesale.
+        app.handle_event(&PromptEvent::Plan {
+            entries: vec![PlanEntry {
+                content: "z".into(),
+                status: "pending".into(),
+            }],
+            raw: serde_json::Value::Null,
+        });
+        assert_eq!(app.plan_progress(), Some((0, 1)));
+        // A malformed (empty) update is ignored.
+        app.handle_event(&PromptEvent::Plan {
+            entries: vec![],
+            raw: serde_json::Value::Null,
+        });
+        assert_eq!(app.plan_progress(), Some((0, 1)));
+        // /new clears the plan but keeps the plan-mode flag (the sandbox
+        // survives session switches, so the indicator must too).
+        app.plan_mode = true;
+        app.reset_conversation();
+        assert_eq!(app.plan_progress(), None);
+        assert!(app.plan_mode);
     }
 
     #[test]
@@ -1175,17 +1518,17 @@ mod tests {
     }
 
     #[test]
-    fn help_slash_prints_help_line() {
+    fn help_slash_opens_the_help_popup() {
         let mut app = app();
         assert_eq!(app.slash_action(&SlashCommand::Help), SlashAction::None);
-        let text = app.viewport.lines()[0].text().to_string();
-        assert!(text.contains("/help"), "missing help text: {text}");
-        assert!(text.contains("/resume"), "missing /resume in help: {text}");
-        assert!(text.contains("/forget"), "missing /forget in help: {text}");
+        assert!(app.help_open, "help popup should be open");
+        assert_eq!(app.help_scroll, 0, "scroll resets on open");
         assert!(
-            text.contains("/quit|/exit"),
-            "missing /exit in help: {text}"
+            app.viewport.lines().is_empty(),
+            "help must not print into the viewport"
         );
+        app.close_help();
+        assert!(!app.help_open);
     }
 
     #[test]
@@ -1675,5 +2018,171 @@ mod tests {
         app.reset_conversation();
         assert!(app.raw_markdown);
         assert!(!app.viewport.markdown_enabled());
+    }
+
+    /// A Terrapin-shaped config-option list (model + reasoning selectors).
+    fn config_options() -> Vec<ConfigOption> {
+        serde_json::from_value(serde_json::json!([
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "default-model",
+                "options": [
+                    { "value": "default-model", "name": "default-model" },
+                    { "value": "gpt-5", "name": "gpt-5" },
+                ],
+            },
+            {
+                "id": "thought_level",
+                "name": "Reasoning Level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "off",
+                "options": [
+                    { "value": "off", "name": "Off" },
+                    { "value": "high", "name": "High" },
+                ],
+            },
+        ]))
+        .expect("fixture parses")
+    }
+
+    #[test]
+    fn parse_slash_model_and_reasoning() {
+        assert_eq!(parse_slash("/model"), Some(SlashCommand::Model(None)));
+        assert_eq!(
+            parse_slash("/model gpt-5"),
+            Some(SlashCommand::Model(Some("gpt-5".to_string())))
+        );
+        assert_eq!(parse_slash("/reason"), Some(SlashCommand::Reasoning(None)));
+        assert_eq!(
+            parse_slash("/reason off"),
+            Some(SlashCommand::Reasoning(Some("off".to_string())))
+        );
+        assert_eq!(
+            parse_slash("/reasoning high"),
+            Some(SlashCommand::Reasoning(Some("high".to_string())))
+        );
+    }
+
+    #[test]
+    fn model_command_opens_the_selector_without_an_argument() {
+        let mut app = app();
+        app.set_config_options(config_options());
+        assert_eq!(
+            app.slash_action(&SlashCommand::Model(None)),
+            SlashAction::None
+        );
+        let selector = app.config_selector.as_ref().expect("selector open");
+        assert_eq!(selector.option.id, MODEL_OPTION_ID);
+        // The cursor starts on the current value.
+        assert_eq!(selector.selected().unwrap().value, "default-model");
+    }
+
+    #[test]
+    fn model_command_with_a_valid_argument_sets_it_directly() {
+        let mut app = app();
+        app.set_config_options(config_options());
+        assert_eq!(
+            app.slash_action(&SlashCommand::Model(Some("gpt-5".into()))),
+            SlashAction::SelectModel("gpt-5".to_string())
+        );
+        assert!(app.config_selector.is_none());
+    }
+
+    #[test]
+    fn model_command_with_an_unknown_argument_reports_the_options() {
+        let mut app = app();
+        app.set_config_options(config_options());
+        assert_eq!(
+            app.slash_action(&SlashCommand::Model(Some("gpt-4".into()))),
+            SlashAction::None
+        );
+        let last = app.viewport.lines().last().expect("a line was pushed");
+        let text = last.text();
+        assert!(text.contains("unknown model 'gpt-4'"), "got: {text}");
+        assert!(text.contains("default-model, gpt-5"), "got: {text}");
+    }
+
+    #[test]
+    fn model_and_reasoning_commands_report_when_not_advertised() {
+        let mut app = app();
+        assert_eq!(
+            app.slash_action(&SlashCommand::Model(None)),
+            SlashAction::None
+        );
+        assert_eq!(
+            app.slash_action(&SlashCommand::Reasoning(None)),
+            SlashAction::None
+        );
+        let texts: Vec<String> = app
+            .viewport
+            .lines()
+            .iter()
+            .map(|line| line.text().to_string())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("no model selection")),
+            "got: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("no reasoning-level selection")),
+            "got: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn reasoning_command_validates_and_sets() {
+        let mut app = app();
+        app.set_config_options(config_options());
+        assert_eq!(
+            app.slash_action(&SlashCommand::Reasoning(Some("high".into()))),
+            SlashAction::SelectReasoning("high".to_string())
+        );
+        assert_eq!(
+            app.slash_action(&SlashCommand::Reasoning(Some("ultra".into()))),
+            SlashAction::None
+        );
+        let last = app.viewport.lines().last().expect("a line was pushed");
+        assert!(
+            last.text().contains("unknown reasoning level 'ultra'"),
+            "got: {}",
+            last.text()
+        );
+    }
+
+    #[test]
+    fn config_selector_navigates_with_wrap_and_digits() {
+        let mut app = app();
+        app.set_config_options(config_options());
+        app.open_config_selector(app.config_option(MODEL_OPTION_ID).unwrap().clone());
+        let selector = app.config_selector.as_mut().unwrap();
+        assert_eq!(selector.cursor, 0);
+        selector.move_up();
+        assert_eq!(selector.cursor, 1); // wraps up to the last option
+        selector.move_down();
+        assert_eq!(selector.cursor, 0);
+        selector.select_digit(2);
+        assert_eq!(selector.cursor, 1);
+        selector.select_digit(9); // past the list: no-op
+        assert_eq!(selector.cursor, 1);
+        app.close_config_selector();
+        assert!(app.config_selector.is_none());
+    }
+
+    #[test]
+    fn status_lists_the_model_and_reasoning() {
+        let mut app = app();
+        app.set_config_options(config_options());
+        app.slash_action(&SlashCommand::Status);
+        let last = app.viewport.lines().last().expect("a line was pushed");
+        let text = last.text();
+        assert!(text.contains("model default-model"), "got: {text}");
+        // `off` is not shown (it means "no extended reasoning").
+        assert!(!text.contains("reasoning"), "got: {text}");
     }
 }

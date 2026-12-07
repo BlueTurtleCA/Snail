@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -32,6 +33,69 @@ pub struct InitializeResult {
     /// Whether the agent advertises the mid-turn steering extension (top-level
     /// `_meta.steering.supported` in the `initialize` result).
     pub steering_supported: bool,
+}
+
+/// One `select`-type session config option advertised by the agent in the
+/// `configOptions` of a `session/new`, `session/load` or
+/// `session/set_config_option` response (the ACP spec's "Session Config
+/// Options"): the model selector, the reasoning-level selector, etc. The
+/// client renders them as pickers and switches values with
+/// [`AcpClient::set_config_option`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigOption {
+    /// The stable option id (e.g. `"model"`, `"thought_level"`).
+    pub id: String,
+    /// The human-readable label.
+    pub name: String,
+    /// An optional description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// The grouping category (e.g. `"model"`, `"thought_level"`).
+    #[serde(default)]
+    pub category: String,
+    /// The currently selected value — always one of `options` (the agent
+    /// falls back to its default for stale selections).
+    #[serde(rename = "currentValue", default)]
+    pub current_value: String,
+    /// The selectable values.
+    #[serde(default)]
+    pub options: Vec<ConfigSelectOption>,
+}
+
+impl ConfigOption {
+    /// Finds a config option by `id` in a parsed list.
+    pub fn find<'a>(options: &'a [ConfigOption], id: &str) -> Option<&'a ConfigOption> {
+        options.iter().find(|option| option.id == id)
+    }
+
+    /// Whether the option offers at least one selectable value.
+    pub fn is_selectable(&self) -> bool {
+        !self.options.is_empty()
+    }
+}
+
+/// One selectable value of a [`ConfigOption`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigSelectOption {
+    /// The value to send to `session/set_config_option`.
+    pub value: String,
+    /// The human-readable label.
+    pub name: String,
+    /// An optional description.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// The `session/new` / `session/load` result: the session id plus the config
+/// options the agent advertises for the session (empty for agents that do
+/// not offer any).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionInfo {
+    /// The session id (from the response's `sessionId`).
+    pub session_id: String,
+    /// The advertised `configOptions` (parsed; empty when absent or
+    /// malformed).
+    pub config_options: Vec<ConfigOption>,
 }
 
 /// The outcome of a [`AcpClient::steer_session`] request (the mid-turn
@@ -213,7 +277,9 @@ impl AcpClient {
     /// recorded in the session table so the fs/terminal handlers can confine
     /// paths to it. Any servers registered via [`AcpClient::set_mcp_servers`]
     /// are advertised in the `mcpServers` parameter (omitted when empty).
-    pub async fn new_session(&self, cwd: &str) -> Result<String, TransportError> {
+    /// The result carries the session id plus the `configOptions` the agent
+    /// advertises for the session (model / reasoning selectors).
+    pub async fn new_session(&self, cwd: &str) -> Result<SessionInfo, TransportError> {
         let mut params = json!({"cwd": cwd});
         if let Some(servers) = mcp_servers_param(&self.inner.mcp_servers) {
             params["mcpServers"] = servers;
@@ -225,11 +291,15 @@ impl AcpClient {
             .await?;
         let session_id = result_session_id(&result)?;
         self.inner.session_table.insert(&session_id, cwd);
-        Ok(session_id)
+        Ok(SessionInfo {
+            session_id,
+            config_options: result_config_options(&result),
+        })
     }
 
     /// Sends `session/load` for an existing session (optionally with a cwd)
-    /// and returns the session id plus the history the agent replayed.
+    /// and returns the [`SessionInfo`] (id plus advertised config options)
+    /// and the history the agent replayed.
     ///
     /// Per ACP, an agent that supports `loadSession` replays the stored
     /// history as ordinary `session/update` notifications around the response.
@@ -241,7 +311,7 @@ impl AcpClient {
         &self,
         session_id: &str,
         cwd: Option<&str>,
-    ) -> Result<(String, Vec<PromptEvent>), TransportError> {
+    ) -> Result<(SessionInfo, Vec<PromptEvent>), TransportError> {
         let mut params = json!({"sessionId": session_id});
         if let Some(cwd) = cwd {
             params["cwd"] = json!(cwd);
@@ -279,7 +349,36 @@ impl AcpClient {
                 _ => break,
             }
         }
-        Ok((loaded_id, replay))
+        Ok((
+            SessionInfo {
+                session_id: loaded_id,
+                config_options: result_config_options(&result),
+            },
+            replay,
+        ))
+    }
+
+    /// Sends `session/set_config_option` (switching one advertised config
+    /// option, e.g. `model` or `thought_level`, to `value`) and returns the
+    /// agent's complete updated `configOptions` list — the ACP spec requires
+    /// the full list in the response so dependent options can change.
+    pub async fn set_config_option(
+        &self,
+        session_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<Vec<ConfigOption>, TransportError> {
+        let params = json!({
+            "sessionId": session_id,
+            "configId": config_id,
+            "value": value,
+        });
+        let result = self
+            .inner
+            .transport
+            .send_request_and_wait("session/set_config_option", &params, DEFAULT_TIMEOUT)
+            .await?;
+        Ok(result_config_options(&result))
     }
 
     /// Sends `session/prompt` and returns a stream of typed events.
@@ -442,6 +541,16 @@ fn mcp_servers_param(mcp_servers: &Mutex<Vec<Value>>) -> Option<Value> {
     } else {
         Some(Value::Array(guard.clone()))
     }
+}
+
+/// Parses the `configOptions` array of a session response. A missing or
+/// malformed list yields an empty vector: agents that do not advertise
+/// config options remain fully functional.
+fn result_config_options(result: &Value) -> Vec<ConfigOption> {
+    result
+        .get("configOptions")
+        .and_then(|options| serde_json::from_value::<Vec<ConfigOption>>(options.clone()).ok())
+        .unwrap_or_default()
 }
 
 /// Parses a `{sessionId: ...}` response, returning the id.

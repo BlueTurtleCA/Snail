@@ -101,6 +101,16 @@ pub struct Behavior {
     /// `{"sessionUpdate": "usage_update", "used": 40000, "size": 280000}`);
     /// the fake wraps it in a `session/update` envelope for the session.
     pub usage_updates: Vec<Value>,
+    /// `plan` payloads the fake emits during the first prompt, after the
+    /// usage updates. Each entry is the `update` object (e.g.
+    /// `{"sessionUpdate": "plan", "entries": [...]}`); wrapped and emitted
+    /// like [`Behavior::usage_updates`].
+    pub plan_updates: Vec<Value>,
+    /// The `configOptions` array the fake advertises on `session/new` /
+    /// `session/load` responses (the model / reasoning selectors). `None`
+    /// advertises none. `session/set_config_option` updates the matching
+    /// option's `currentValue` in the list it echoes back.
+    pub config_options: Option<Value>,
 }
 
 /// Writes one line to the fake's stdout (the client's stdin is separate).
@@ -333,12 +343,46 @@ async fn run(
                                 .await;
                             }
                             "session/new" => {
+                                let mut result = json!({ "sessionId": "sess-1" });
+                                if let Some(options) = &behavior.config_options {
+                                    result["configOptions"] = options.clone();
+                                }
+                                write_line(
+                                    &writer,
+                                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                                )
+                                .await;
+                            }
+                            "session/set_config_option" => {
+                                let config_id = msg
+                                    .get("params")
+                                    .and_then(|p| p.get("configId"))
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let value = msg
+                                    .get("params")
+                                    .and_then(|p| p.get("value"))
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                // Echo the full list back with the matching
+                                // option's `currentValue` switched (the ACP
+                                // spec requires the complete list).
+                                let mut options = behavior.config_options.clone().unwrap_or_else(|| json!([]));
+                                if let Some(options_arr) = options.as_array_mut() {
+                                    for option in options_arr.iter_mut() {
+                                        if option.get("id").and_then(|i| i.as_str()) == Some(config_id.as_str()) {
+                                            option["currentValue"] = json!(value);
+                                        }
+                                    }
+                                }
                                 write_line(
                                     &writer,
                                     &json!({
                                         "jsonrpc": "2.0",
                                         "id": id,
-                                        "result": { "sessionId": "sess-1" },
+                                        "result": { "configOptions": options },
                                     }),
                                 )
                                 .await;
@@ -360,13 +404,13 @@ async fn run(
                                         write_line(&writer, notification).await;
                                     }
                                 }
+                                let mut result = json!({ "sessionId": sid });
+                                if let Some(options) = &behavior.config_options {
+                                    result["configOptions"] = options.clone();
+                                }
                                 write_line(
                                     &writer,
-                                    &json!({
-                                        "jsonrpc": "2.0",
-                                        "id": id,
-                                        "result": { "sessionId": sid },
-                                    }),
+                                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                                 )
                                 .await;
                             }
@@ -401,6 +445,22 @@ async fn run(
                                 // for this session (each entry is the update
                                 // object; see Behavior::usage_updates).
                                 for update in &behavior.usage_updates {
+                                    write_line(
+                                        &writer,
+                                        &json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "session/update",
+                                            "params": {
+                                                "sessionId": session_id,
+                                                "update": update,
+                                            },
+                                        }),
+                                    )
+                                    .await;
+                                }
+                                // Any scripted plan payloads, wrapped the same
+                                // way (see Behavior::plan_updates).
+                                for update in &behavior.plan_updates {
                                     write_line(
                                         &writer,
                                         &json!({

@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use snail::acp::{AcpClient, PromptEvent, SteeringOutcome, Transport};
 
 mod fixtures;
@@ -48,7 +48,11 @@ async fn round_trip_initialize_new_prompt_delete() {
     assert_eq!(info.protocol_version, 1);
     assert_eq!(info.agent_info["name"], "fake-agent");
 
-    let session = client.new_session(".").await.expect("session/new failed");
+    let session = client
+        .new_session(".")
+        .await
+        .expect("session/new failed")
+        .session_id;
     assert_eq!(session, "sess-1");
 
     let mut stream = client
@@ -119,7 +123,11 @@ async fn usage_update_is_parsed_with_cost() {
     let client = AcpClient::new(transport);
     install_handlers(&client).await;
 
-    let session = client.new_session(".").await.expect("session/new failed");
+    let session = client
+        .new_session(".")
+        .await
+        .expect("session/new failed")
+        .session_id;
     let mut stream = client
         .prompt(&session, "hello")
         .await
@@ -145,6 +153,59 @@ async fn usage_update_is_parsed_with_cost() {
 }
 
 #[tokio::test]
+async fn plan_update_is_parsed_with_entries() {
+    let fake = spawn_fake(Behavior {
+        plan_updates: vec![json!({
+            "sessionUpdate": "plan",
+            "entries": [
+                { "content": "Understand the layout", "status": "completed" },
+                { "content": "Add the plan panel", "status": "in_progress" },
+                { "content": "Write the tests", "status": "pending" },
+            ],
+        })],
+        ..Default::default()
+    })
+    .await;
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies: _,
+        last_params: _,
+        logged_methods: _,
+    } = fake;
+    let transport = Transport::new(client_stdin, client_stdout);
+    let client = AcpClient::new(transport);
+    install_handlers(&client).await;
+
+    let session = client
+        .new_session(".")
+        .await
+        .expect("session/new failed")
+        .session_id;
+    let mut stream = client
+        .prompt(&session, "hello")
+        .await
+        .expect("session/prompt failed");
+    let events = collect_events(&mut stream, Duration::from_secs(5)).await;
+
+    let entries = events
+        .iter()
+        .find_map(|event| match event {
+            PromptEvent::Plan { entries, .. } => Some(entries),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected a plan event, got: {events:?}"));
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].content, "Understand the layout");
+    assert_eq!(entries[0].status, "completed");
+    assert_eq!(entries[1].status, "in_progress");
+    assert_eq!(entries[2].status, "pending");
+
+    join.abort();
+}
+
+#[tokio::test]
 async fn prompt_cancelled_on_cancel_notification() {
     let fake = spawn_fake(Behavior {
         wait_for_cancel: true,
@@ -164,7 +225,11 @@ async fn prompt_cancelled_on_cancel_notification() {
     let client = AcpClient::new(transport);
     install_handlers(&client).await;
 
-    let session = client.new_session(".").await.expect("session/new failed");
+    let session = client
+        .new_session(".")
+        .await
+        .expect("session/new failed")
+        .session_id;
     let mut stream = client
         .prompt(&session, "hello")
         .await
@@ -223,11 +288,11 @@ async fn load_session_returns_the_echoed_id() {
     let transport = Transport::new(client_stdin, client_stdout);
     let client = AcpClient::new(transport);
 
-    let (sid, replay) = client
+    let (info, replay) = client
         .load_session("sess-loaded", Some("."))
         .await
         .expect("session/load failed");
-    assert_eq!(sid, "sess-loaded");
+    assert_eq!(info.session_id, "sess-loaded");
     // The default fake does not replay anything.
     assert!(replay.is_empty());
 
@@ -353,11 +418,11 @@ async fn load_session_replays_the_stored_history() {
     let transport = Transport::new(client_stdin, client_stdout);
     let client = AcpClient::new(transport);
 
-    let (sid, events) = client
+    let (info, events) = client
         .load_session("sess-loaded", Some("."))
         .await
         .expect("session/load failed");
-    assert_eq!(sid, "sess-loaded");
+    assert_eq!(info.session_id, "sess-loaded");
     assert_eq!(
         events,
         vec![
@@ -571,7 +636,8 @@ async fn fs_read_text_file_round_trip_through_handlers() {
     let session = client
         .new_session(workspace.to_string_lossy().as_ref())
         .await
-        .expect("session/new failed");
+        .expect("session/new failed")
+        .session_id;
     let mut stream = client
         .prompt(&session, "hello")
         .await
@@ -617,7 +683,8 @@ async fn fs_write_text_file_round_trip_through_handlers() {
     let session = client
         .new_session(workspace.to_string_lossy().as_ref())
         .await
-        .expect("session/new failed");
+        .expect("session/new failed")
+        .session_id;
     let mut stream = client
         .prompt(&session, "write a file")
         .await
@@ -683,7 +750,8 @@ async fn terminal_create_wait_release_round_trip_through_client() {
     let session = client
         .new_session(workspace.to_string_lossy().as_ref())
         .await
-        .expect("session/new failed");
+        .expect("session/new failed")
+        .session_id;
     let mut stream = client
         .prompt(&session, "run a command")
         .await
@@ -718,5 +786,167 @@ async fn terminal_create_wait_release_round_trip_through_client() {
     assert!(release.error.is_none(), "release failed: {release:?}");
 
     let _ = collect_events(&mut stream, Duration::from_secs(2)).await;
+    join.abort();
+}
+
+/// A Terrapin-shaped `configOptions` array: the model selector and the
+/// reasoning-level selector.
+fn config_options_json() -> Value {
+    json!([
+        {
+            "id": "model",
+            "name": "Model",
+            "description": "The model that answers this session",
+            "category": "model",
+            "type": "select",
+            "currentValue": "default-model",
+            "options": [
+                { "value": "default-model", "name": "default-model" },
+                { "value": "gpt-5", "name": "gpt-5" },
+            ],
+        },
+        {
+            "id": "thought_level",
+            "name": "Reasoning Level",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "off",
+            "options": [
+                { "value": "off", "name": "Off" },
+                { "value": "high", "name": "High" },
+            ],
+        },
+    ])
+}
+
+#[tokio::test]
+async fn session_new_and_load_parse_the_advertised_config_options() {
+    let fake = spawn_fake(Behavior {
+        config_options: Some(config_options_json()),
+        ..Default::default()
+    })
+    .await;
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies: _,
+        last_params: _,
+        logged_methods: _,
+    } = fake;
+    let transport = Transport::new(client_stdin, client_stdout);
+    let client = AcpClient::new(transport);
+
+    let info = client.new_session(".").await.expect("session/new failed");
+    assert_eq!(info.config_options.len(), 2);
+    let model = info
+        .config_options
+        .iter()
+        .find(|o| o.id == "model")
+        .expect("model option");
+    assert_eq!(model.current_value, "default-model");
+    assert_eq!(
+        model.description.as_deref(),
+        Some("The model that answers this session")
+    );
+    assert!(
+        model.options.iter().any(|o| o.value == "gpt-5"),
+        "missing gpt-5: {model:?}"
+    );
+    let reasoning = info
+        .config_options
+        .iter()
+        .find(|o| o.id == "thought_level")
+        .expect("reasoning option");
+    assert_eq!(reasoning.current_value, "off");
+
+    let loaded = client
+        .load_session("sess-loaded", Some("."))
+        .await
+        .expect("session/load failed");
+    assert_eq!(loaded.0.config_options.len(), 2);
+
+    join.abort();
+}
+
+#[tokio::test]
+async fn agents_without_config_options_yield_an_empty_list() {
+    let fake = spawn_fake(Behavior::default()).await;
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies: _,
+        last_params: _,
+        logged_methods: _,
+    } = fake;
+    let transport = Transport::new(client_stdin, client_stdout);
+    let client = AcpClient::new(transport);
+
+    let info = client.new_session(".").await.expect("session/new failed");
+    assert!(info.config_options.is_empty());
+
+    join.abort();
+}
+
+#[tokio::test]
+async fn set_config_option_sends_params_and_returns_the_full_list() {
+    let fake = spawn_fake(Behavior {
+        config_options: Some(config_options_json()),
+        ..Default::default()
+    })
+    .await;
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies: _,
+        last_params,
+        logged_methods,
+    } = fake;
+    let transport = Transport::new(client_stdin, client_stdout);
+    let client = AcpClient::new(transport);
+    install_handlers(&client).await;
+
+    let session = client
+        .new_session(".")
+        .await
+        .expect("session/new failed")
+        .session_id;
+    let options = client
+        .set_config_option(&session, "model", "gpt-5")
+        .await
+        .expect("set_config_option failed");
+
+    // The full list comes back with the switched `currentValue`.
+    let model = options
+        .iter()
+        .find(|o| o.id == "model")
+        .expect("model option");
+    assert_eq!(model.current_value, "gpt-5");
+    let reasoning = options
+        .iter()
+        .find(|o| o.id == "thought_level")
+        .expect("reasoning option");
+    assert_eq!(reasoning.current_value, "off");
+
+    // The request carried the session, option id and value.
+    let params = last_params
+        .lock()
+        .unwrap()
+        .get("session/set_config_option")
+        .cloned()
+        .expect("missing session/set_config_option params");
+    assert_eq!(params["sessionId"], json!(session));
+    assert_eq!(params["configId"], json!("model"));
+    assert_eq!(params["value"], json!("gpt-5"));
+    assert!(
+        logged_methods
+            .lock()
+            .unwrap()
+            .contains(&"session/set_config_option".to_string()),
+        "method not logged"
+    );
+
     join.abort();
 }

@@ -306,7 +306,7 @@ async fn run_headless_with_prompt(cli: &Cli, mode: HeadlessMode, prompt: &str) -
 
     let workspace = config.workspace.to_string_lossy().to_string();
     let session_id = match client.new_session(&workspace).await {
-        Ok(id) => id,
+        Ok(info) => info.session_id,
         Err(err) => {
             eprintln!("error: session/new failed: {err}");
             let _ = server.shutdown().await;

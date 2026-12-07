@@ -20,7 +20,7 @@ use crate::config::Config;
 use crate::mcp::tools::{PromptAnswer, PromptHub};
 use crate::sessions::{ResumeTarget, SessionEntry, SessionLog, age_label, now_ms, resolve_resume};
 
-use super::app::{App, SlashAction, parse_slash};
+use super::app::{App, MODEL_OPTION_ID, REASONING_OPTION_ID, SlashAction, parse_slash};
 use super::git;
 use super::guard::TerminalGuard;
 use super::paste::{PASTE_GAP, PasteCoalescer};
@@ -100,8 +100,9 @@ pub async fn run_tui(
     // sessions never show up in /resume.
     if app.session_id.is_none() {
         match client.new_session(&workspace).await {
-            Ok(id) => {
-                app.set_session(&id);
+            Ok(info) => {
+                app.set_session(&info.session_id);
+                app.set_config_options(info.config_options);
             }
             Err(err) => {
                 app.push_line(Line::System {
@@ -284,10 +285,12 @@ pub async fn run_tui(
         if was_turning && !app.turning {
             git_ticker.force = true;
             // Auto-deliver the next queued message when the turn completed
-            // normally. A cancelled or failed turn keeps the queue (the user
-            // sends or clears it manually; see `App::take_queued_after_turn`).
+            // normally. It leaves the pending dock and is echoed into the
+            // conversation here, so the dock never hides what was sent. A
+            // cancelled or failed turn keeps the queue (the user sends or
+            // clears it manually; see `App::take_queued_after_turn`).
             if let Some(text) = app.take_queued_after_turn() {
-                if dispatch_prompt(client, app, &mut stream, session_log, text, false).await? {
+                if dispatch_prompt(client, app, &mut stream, session_log, text, true).await? {
                     quit = true;
                 }
             }
@@ -367,8 +370,9 @@ fn handle_mouse(
     client: &AcpClient,
     terminal: &Terminal<CrosstermBackend<&mut io::Stdout>>,
 ) {
-    // The prompt overlay owns the screen while it is up.
-    if app.prompt.is_some() {
+    // The prompt overlay, the config selector and the help popup own the
+    // screen while they are up.
+    if app.prompt.is_some() || app.config_selector.is_some() || app.help_open {
         return;
     }
     match mouse.kind {
@@ -387,14 +391,14 @@ fn handle_mouse(
         return;
     };
     let terminal_view = build_terminal_view(client, app);
-    if let Some(index) = render::collapsible_header_at(
-        app,
-        terminal_view.as_ref(),
-        ratatui::layout::Rect::new(0, 0, size.width, size.height),
-        mouse.row,
-        mouse.column,
-    ) {
+    let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+    if let Some(index) =
+        render::collapsible_header_at(app, terminal_view.as_ref(), area, mouse.row, mouse.column)
+    {
         app.toggle_collapsible(index);
+    }
+    if render::plan_toggle_at(app, terminal_view.as_ref(), area, mouse.row, mouse.column) {
+        app.toggle_plan_panel();
     }
 }
 
@@ -554,6 +558,16 @@ async fn handle_key(
         return Ok(false);
     }
 
+    // While the model/reasoning selector is up, it owns the keyboard.
+    if app.config_selector.is_some() {
+        return handle_config_selector_key(key, client, app).await;
+    }
+
+    // While the help popup is up, it owns the keyboard.
+    if app.help_open {
+        return handle_help_key(key, app);
+    }
+
     match key.code {
         // Quit / cancel.
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -572,15 +586,22 @@ async fn handle_key(
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
             app.input.insert_newline();
         }
-        // Steering (Ctrl+Enter): while a turn is in flight and the agent
-        // advertises the steering extension, deliver the buffer to the
-        // running turn. Otherwise it falls back to the Enter behavior (queue
-        // while working, submit when idle).
+        // Steering (Ctrl+Enter or Ctrl+S): while a turn is in flight and the
+        // agent advertises the steering extension, deliver the buffer to the
+        // running turn. Otherwise Ctrl+Enter falls back to the Enter behavior
+        // (queue while working, submit when idle). Ctrl+S is the alias for
+        // terminals (macOS Terminal) that intercept Ctrl+Enter; when it can't
+        // steer it no-ops rather than submitting.
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => {
             if app.turning && app.steering_supported {
                 return steer_buffer(client, app, stream, session_log).await;
             }
             return handle_submit(client, app, stream, session_log).await;
+        }
+        KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if app.turning && app.steering_supported {
+                return steer_buffer(client, app, stream, session_log).await;
+            }
         }
         // Submit (single Enter).
         KeyCode::Enter => {
@@ -608,6 +629,11 @@ async fn handle_key(
         // Raw/rendered Markdown toggle (viewport-wide; [raw] in the status bar).
         KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.toggle_raw_markdown();
+        }
+        // Plan panel minimize/restore toggle (the tab on the right edge and
+        // the panel's title row also toggle it by click).
+        KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.toggle_plan_panel();
         }
         // Clear the queued messages (Ctrl+Q).
         KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -663,11 +689,15 @@ async fn handle_submit(
                 crate::ui::app::SlashCommand::Help
                     | crate::ui::app::SlashCommand::Status
                     | crate::ui::app::SlashCommand::Quit
+                    | crate::ui::app::SlashCommand::Model(_)
+                    | crate::ui::app::SlashCommand::Reasoning(_)
             ) {
                 return handle_slash(client, stream, app, slash, session_log).await;
             }
         }
-        app.note_user_message(&text);
+        // The message waits in the pending dock (faded above the input)
+        // instead of breaking up the chat log; it is echoed into the
+        // conversation when the turn ends and it is delivered.
         if app.queue_message(text) == 1 {
             queue_hint(app);
         }
@@ -680,17 +710,20 @@ async fn handle_submit(
 /// The one-time hint shown when the first message is queued.
 fn queue_hint(app: &mut App) {
     app.push_line(Line::System {
-        text: "queued - sent automatically when the turn ends (Ctrl+Q to clear)".to_string(),
+        text: "queued above the input - sent automatically when the turn ends (Ctrl+Q to clear)"
+            .to_string(),
         error: false,
     });
 }
 
-/// Ctrl+Enter while a turn is in flight (agent advertised steering): deliver
+/// Ctrl+Enter / Ctrl+S while a turn is in flight (agent advertised steering): deliver
 /// the buffer to the running turn via the `_session/steering` extension. The
-/// message is echoed up front; the outcome decides where it lands:
-/// - [`SteeringOutcome::Injected`]: the agent folds it into the running turn.
+/// outcome decides where the message lands:
+/// - [`SteeringOutcome::Injected`]: the agent folds it into the running turn;
+///   the message is echoed into the conversation right away.
 /// - [`SteeringOutcome::PromptRequired`] / [`SteeringOutcome::StartedNewTurn`]:
-///   the turn had already settled — [`deliver_settled`] owns it from here.
+///   the turn had already settled — [`deliver_settled`] owns it from here
+///   (queued into the pending dock, or sent as an ordinary prompt).
 /// - transport error: same fallback, so a steering failure never loses the
 ///   message.
 async fn steer_buffer(
@@ -702,11 +735,11 @@ async fn steer_buffer(
     let Some(text) = app.submit_input() else {
         return Ok(false);
     };
-    // Echo up front: the message is on its way to the agent either way.
-    app.note_user_message(&text);
     let session_id = app.session_id.clone().unwrap_or_default();
     match client.steer_session(&session_id, &text).await {
         Ok(SteeringOutcome::Injected) => {
+            // It joined the running turn: show it in the conversation now.
+            app.note_user_message(&text);
             app.push_line(Line::System {
                 text: "steered - joins the running turn".to_string(),
                 error: false,
@@ -734,10 +767,11 @@ async fn steer_buffer(
 }
 
 /// Delivers a message whose steering was declined (the agent's turn had
-/// already settled): queue it when snail still thinks a turn is in flight
-/// (the StopReason is on its way and the auto-send hook picks it up),
-/// otherwise send it as an ordinary prompt now. Never send a prompt while
-/// snail believes a turn is in flight — the agent would cancel it.
+/// already settled): queue it into the pending dock when snail still thinks
+/// a turn is in flight (the StopReason is on its way and the auto-send hook
+/// picks it up), otherwise send it as an ordinary prompt now. Never send a
+/// prompt while snail believes a turn is in flight — the agent would cancel
+/// it.
 async fn deliver_settled(
     client: &AcpClient,
     app: &mut App,
@@ -749,13 +783,15 @@ async fn deliver_settled(
         app.queue_message(text);
         return Ok(false);
     }
-    dispatch_prompt(client, app, stream, session_log, text, false).await
+    dispatch_prompt(client, app, stream, session_log, text, true).await
 }
 
 /// Runs a submitted prompt: the bare `/exit-plan` toggle and slash commands
 /// are handled locally; everything else starts a turn via [`start_prompt`].
-/// `echo` controls whether the user message is echoed first (queued messages
-/// were echoed when they were queued). Returns `true` if the app should quit.
+/// `echo` controls whether the user message is echoed into the conversation
+/// first (queued messages waited faded in the pending dock; they are echoed
+/// here, when they are actually delivered). Returns `true` if the app should
+/// quit.
 async fn dispatch_prompt(
     client: &AcpClient,
     app: &mut App,
@@ -767,11 +803,22 @@ async fn dispatch_prompt(
     // Bare `/exit-plan` exits plan mode locally (no agent round-trip).
     if text == "/exit-plan" {
         client.tool_policy().set_plan_mode(false);
+        app.plan_mode = false;
         app.push_line(Line::System {
             text: "plan mode: off - the next prompt runs without the plan sandbox".to_string(),
             error: false,
         });
         return Ok(false);
+    }
+    // `/exit-plan <prompt>` also exits plan mode locally, then sends the
+    // prompt (the Ctrl+P exit prefix promises one Enter leaves plan mode).
+    if text.starts_with("/exit-plan") && app.plan_mode {
+        client.tool_policy().set_plan_mode(false);
+        app.plan_mode = false;
+        app.push_line(Line::System {
+            text: "plan mode: off - the next prompt runs without the plan sandbox".to_string(),
+            error: false,
+        });
     }
     // `/plan ...` and `/exit-plan ...` are ordinary prompts for the agent
     // (the plan-prefix convention) — they must not be mistaken for slash
@@ -785,11 +832,12 @@ async fn dispatch_prompt(
     start_prompt(client, app, stream, session_log, text, echo).await
 }
 
-/// Echoes the user message (when asked), switches the plan-mode sandbox for
-/// the prompt, sends `session/prompt` and records the session in the snail-side
-/// log. A prompt starting with /plan drives the client-side sandbox for this
-/// turn. Returns `true` if the app should quit (never, currently — kept
-/// symmetric with the other handlers).
+/// Echoes the user message (when asked), engages the plan-mode sandbox for a
+/// `/plan ...` prompt, sends `session/prompt` and records the session in the
+/// snail-side log. Once engaged, plan mode persists across follow-up prompts
+/// until the user exits it (bare `/exit-plan` or the Ctrl+P seed prefix).
+/// Returns `true` if the app should quit (never, currently — kept symmetric
+/// with the other handlers).
 async fn start_prompt(
     client: &AcpClient,
     app: &mut App,
@@ -802,9 +850,16 @@ async fn start_prompt(
         app.note_user_message(&text);
     }
     app.begin_turn();
-    client
-        .tool_policy()
-        .set_plan_mode(App::is_plan_prompt(&text));
+    // A `/plan ...` prompt engages the sandbox; a plain follow-up prompt
+    // leaves an already-engaged plan mode untouched (only `/exit-plan`,
+    // bare or with a prompt, clears it).
+    if App::is_plan_prompt(&text) {
+        client.tool_policy().set_plan_mode(true);
+        // The UI follows the sandbox: the `[plan]` indicator and the cyan
+        // input border stay on for as long as plan mode is engaged, not
+        // just while the buffer still carries the prefix.
+        app.plan_mode = true;
+    }
     let session_id = app.session_id.clone().unwrap_or_default();
     match client.prompt(&session_id, &text).await {
         Ok(prompt_stream) => {
@@ -871,11 +926,12 @@ async fn handle_slash(
             // Start a fresh session.
             let workspace = app.workspace.to_string_lossy().to_string();
             match client.new_session(&workspace).await {
-                Ok(id) => {
+                Ok(info) => {
                     app.reset_conversation();
-                    app.set_session(&id);
+                    app.set_session(&info.session_id);
+                    app.set_config_options(info.config_options);
                     app.push_line(Line::System {
-                        text: format!("new session {id}"),
+                        text: format!("new session {}", info.session_id),
                         error: false,
                     });
                 }
@@ -916,12 +972,13 @@ async fn handle_slash(
                     cancel_in_flight_turn(client, app, stream).await;
                     let workspace = app.workspace.to_string_lossy().to_string();
                     match client.load_session(&session_id, Some(&workspace)).await {
-                        Ok((id, replay)) => {
+                        Ok((info, replay)) => {
                             app.reset_conversation();
-                            app.set_session(&id);
-                            session_log.record(&id, &app.workspace, now_ms());
+                            app.set_session(&info.session_id);
+                            app.set_config_options(info.config_options);
+                            session_log.record(&info.session_id, &app.workspace, now_ms());
                             app.push_line(Line::System {
-                                text: format!("resumed session {id}"),
+                                text: format!("resumed session {}", info.session_id),
                                 error: false,
                             });
                             // Render the agent's replayed history (if any).
@@ -998,8 +1055,147 @@ async fn handle_slash(
             forget_all_sessions(client, session_log, app).await;
             Ok(false)
         }
+        SlashAction::SelectModel(value) => {
+            apply_config_option(client, app, MODEL_OPTION_ID, &value).await?;
+            // A model pick chains into the reasoning-level selector (the
+            // GitHub CLI flow), when the agent advertises one.
+            open_reasoning_selector_if_available(app);
+            Ok(false)
+        }
+        SlashAction::SelectReasoning(value) => {
+            apply_config_option(client, app, REASONING_OPTION_ID, &value).await?;
+            Ok(false)
+        }
         SlashAction::None => Ok(false),
     }
+}
+
+/// Applies one config-option change (model / reasoning level) via
+/// `session/set_config_option` and refreshes the advertised options from the
+/// agent's full response. The session persists the selection, so `/resume`
+/// restores it.
+async fn apply_config_option(
+    client: &AcpClient,
+    app: &mut App,
+    config_id: &str,
+    value: &str,
+) -> Result<(), TuiError> {
+    let Some(session_id) = app.session_id.clone() else {
+        app.push_line(Line::System {
+            text: "no session yet - /new first".to_string(),
+            error: true,
+        });
+        return Ok(());
+    };
+    match client
+        .set_config_option(&session_id, config_id, value)
+        .await
+    {
+        Ok(options) => {
+            app.set_config_options(options);
+            app.push_line(Line::System {
+                text: format!("{config_id}: {value}"),
+                error: false,
+            });
+        }
+        Err(err) => {
+            app.push_line(Line::System {
+                text: format!("failed to set {config_id}: {err}"),
+                error: true,
+            });
+            app.error = Some(format!("failed to set {config_id}: {err}"));
+        }
+    }
+    Ok(())
+}
+
+/// Opens the reasoning-level selector after a model pick, when the agent
+/// advertises one with selectable values (the GitHub CLI flow: pick the
+/// model, then the reasoning level).
+fn open_reasoning_selector_if_available(app: &mut App) {
+    if let Some(reasoning) = app
+        .config_option(REASONING_OPTION_ID)
+        .filter(|o| o.is_selectable())
+        .cloned()
+    {
+        app.open_config_selector(reasoning);
+    }
+}
+
+/// Handles one key while the model/reasoning selector owns the keyboard:
+/// navigation, confirm (apply via `session/set_config_option`; a model pick
+/// chains into the reasoning selector) and cancel.
+async fn handle_config_selector_key(
+    key: KeyEvent,
+    client: &AcpClient,
+    app: &mut App,
+) -> Result<bool, TuiError> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
+    match key.code {
+        KeyCode::Esc => {
+            app.close_config_selector();
+        }
+        KeyCode::Char('c') if ctrl => {
+            app.close_config_selector();
+        }
+        KeyCode::Enter if !ctrl && !key.modifiers.contains(KeyModifiers::SHIFT) => {
+            let Some(value) = app
+                .config_selector
+                .as_ref()
+                .and_then(|selector| selector.selected())
+                .map(|selected| selected.value.clone())
+            else {
+                return Ok(false);
+            };
+            let Some(config_id) = app
+                .config_selector
+                .as_ref()
+                .map(|selector| selector.option.id.clone())
+            else {
+                return Ok(false);
+            };
+            app.close_config_selector();
+            apply_config_option(client, app, &config_id, &value).await?;
+            if config_id == MODEL_OPTION_ID {
+                open_reasoning_selector_if_available(app);
+            }
+        }
+        KeyCode::Up => {
+            if let Some(selector) = app.config_selector.as_mut() {
+                selector.move_up();
+            }
+        }
+        KeyCode::Down => {
+            if let Some(selector) = app.config_selector.as_mut() {
+                selector.move_down();
+            }
+        }
+        KeyCode::Char(digit @ '1'..='9') if plain => {
+            if let Some(selector) = app.config_selector.as_mut() {
+                selector.select_digit(digit as u8);
+            }
+        }
+        _ => {}
+    }
+    Ok(false)
+}
+
+/// Handles one key while the `/help` popup owns the keyboard: arrow-key
+/// scrolling (the render clamps the offset to the content) and close.
+fn handle_help_key(key: KeyEvent, app: &mut App) -> Result<bool, TuiError> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Esc | KeyCode::Enter => app.close_help(),
+        KeyCode::Char('c') if ctrl => app.close_help(),
+        KeyCode::Up => app.help_scroll = app.help_scroll.saturating_sub(1),
+        KeyCode::Down => app.help_scroll = app.help_scroll.saturating_add(1),
+        KeyCode::PageUp => app.help_scroll = app.help_scroll.saturating_sub(8),
+        KeyCode::PageDown => app.help_scroll = app.help_scroll.saturating_add(8),
+        KeyCode::Home => app.help_scroll = 0,
+        _ => {}
+    }
+    Ok(false)
 }
 
 /// Forgets every session recorded for the current workspace (`/forget all`):
