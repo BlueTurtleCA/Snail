@@ -383,6 +383,23 @@ async fn run(
                                     .await;
                                     sleep(Duration::from_millis(20)).await;
                                 }
+                                // Any scripted usage_update payloads, wrapped
+                                // for this session (each entry is the update
+                                // object; see Behavior::usage_updates).
+                                for update in &behavior.usage_updates {
+                                    write_line(
+                                        &writer,
+                                        &json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "session/update",
+                                            "params": {
+                                                "sessionId": session_id,
+                                                "update": update,
+                                            },
+                                        }),
+                                    )
+                                    .await;
+                                }
                                 if !behavior.script.is_empty() {
                                     let writer2 = writer.clone();
                                     let replies2 = recorded_replies.clone();

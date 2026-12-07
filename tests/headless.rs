@@ -6,7 +6,7 @@ mod fixtures;
 
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use snail::acp::{AcpClient, Transport};
 
 use fixtures::{Behavior, FakeAgent, install_handlers, spawn_fake};
@@ -85,6 +85,43 @@ async fn json_emits_ndjson_and_final_stop_line() {
     let last = &parsed[parsed.len() - 1];
     assert_eq!(last["type"], "stop");
     assert_eq!(last["stopReason"], "end_turn");
+    assert_eq!(outcome.exit_code(), 0);
+}
+
+#[tokio::test]
+async fn json_emits_usage_update_lines() {
+    let fake = spawn_fake(Behavior {
+        usage_updates: vec![json!({
+            "sessionUpdate": "usage_update",
+            "used": 1200,
+            "size": 16000,
+        })],
+        ..Default::default()
+    })
+    .await;
+    let client = make_client(fake);
+    install_handlers(&client).await;
+    let _ = client.initialize().await.expect("initialize failed");
+    let session = client.new_session(".").await.expect("session/new failed");
+
+    let mut out = Vec::new();
+    let outcome = snail::headless::run_json(&client, &session, "hello", &mut out)
+        .await
+        .expect("run_json failed");
+
+    let text = String::from_utf8(out).expect("stdout should be UTF-8");
+    let usage = text
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<Value>(line)
+                .unwrap_or_else(|e| panic!("invalid NDJSON line: {line:?} ({e})"))
+        })
+        .find(|v| v["type"] == "usage_update")
+        .expect("expected a usage_update line, got: {text:?}");
+    assert_eq!(usage["used"], 1200);
+    assert_eq!(usage["size"], 16000);
+    // The scripted update carries no cost, so the line must omit it.
+    assert!(usage.get("cost").is_none(), "unexpected cost: {usage:?}");
     assert_eq!(outcome.exit_code(), 0);
 }
 

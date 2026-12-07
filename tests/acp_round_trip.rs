@@ -95,6 +95,54 @@ async fn round_trip_initialize_new_prompt_delete() {
 }
 
 #[tokio::test]
+async fn usage_update_is_parsed_with_cost() {
+    let fake = spawn_fake(Behavior {
+        usage_updates: vec![json!({
+            "sessionUpdate": "usage_update",
+            "used": 40000,
+            "size": 280000,
+            "cost": { "amount": 0.045, "currency": "USD" },
+        })],
+        ..Default::default()
+    })
+    .await;
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies: _,
+        logged_methods: _,
+    } = fake;
+    let transport = Transport::new(client_stdin, client_stdout);
+    let client = AcpClient::new(transport);
+    install_handlers(&client).await;
+
+    let session = client.new_session(".").await.expect("session/new failed");
+    let mut stream = client
+        .prompt(&session, "hello")
+        .await
+        .expect("session/prompt failed");
+    let events = collect_events(&mut stream, Duration::from_secs(5)).await;
+
+    let (used, size, cost) = events
+        .iter()
+        .find_map(|event| match event {
+            PromptEvent::UsageUpdate {
+                used, size, cost, ..
+            } => Some((used, size, cost)),
+            _ => None,
+        })
+        .expect("expected a usage_update event, got: {events:?}");
+    assert_eq!(used.as_ref(), Some(&40000));
+    assert_eq!(size.as_ref(), Some(&280000));
+    let cost = cost.as_ref().expect("expected the cost to be parsed");
+    assert_eq!(cost.amount, 0.045);
+    assert_eq!(cost.currency, "USD");
+
+    join.abort();
+}
+
+#[tokio::test]
 async fn prompt_cancelled_on_cancel_notification() {
     let fake = spawn_fake(Behavior {
         wait_for_cancel: true,
