@@ -22,3 +22,6 @@ rustc-ice-*.txt
 
 # JetBrains
 .idea/
+
+# Agent scratch space (web-fetch caches, downloaded fixtures)
+.terrapin/
