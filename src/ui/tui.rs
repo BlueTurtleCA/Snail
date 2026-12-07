@@ -176,20 +176,25 @@ pub async fn run_tui(
                                         // Buffer it; the burst flushes as one block.
                                         coalescer.push_char(c);
                                     } else {
-                                        // Only a non-empty burst buffer means a
-                                        // paste is in progress: a lone Enter
-                                        // right after typing still submits, it
-                                        // is not a mid-paste newline.
-                                        let burst_in_progress = !coalescer.is_empty();
+                                        // Any event in this branch arrived
+                                        // within PASTE_GAP of the previous
+                                        // one, so it is part of the paste
+                                        // burst regardless of whether the
+                                        // buffer still holds characters:
+                                        // flushing on one Enter empties the
+                                        // buffer, and a second rapid Enter
+                                        // (a pasted blank line) must still
+                                        // be a newline. A human-typed Enter
+                                        // arrives well beyond PASTE_GAP and
+                                        // submits via the non-rapid branch.
                                         flush_paste(&mut coalescer, app);
-                                        if burst_in_progress
-                                            && key.code == KeyCode::Enter
+                                        if key.code == KeyCode::Enter
                                             && !key.modifiers.contains(KeyModifiers::SHIFT)
                                         {
                                             // An Enter inside a paste burst is
                                             // a newline, not a submit.
                                             app.input.insert_newline();
-                                        } else if burst_in_progress && key.code == KeyCode::Tab {
+                                        } else if key.code == KeyCode::Tab {
                                             // A tab inside a paste burst (code
                                             // indentation) is literal text,
                                             // not the toggle-thoughts key.

@@ -309,6 +309,20 @@ impl AcpClient {
                         }
                     }
                     result = &mut pending => {
+                        // The response can overtake `session/update`
+                        // notifications that were already broadcast: when the
+                        // pump isn't polled between them, both branches are
+                        // ready and `select!` may take the response first,
+                        // silently dropping the buffered updates. Drain them
+                        // before emitting the terminal event so every update
+                        // the agent sent before its response is delivered.
+                        while let Ok(notif) = updates.try_recv() {
+                            if let Some(event) = parse_update(&notif, &session_id) {
+                                if tx.send(event).await.is_err() {
+                                    return; // receiver dropped (stream aborted)
+                                }
+                            }
+                        }
                         let event = match result {
                             Err(_recv) => PromptEvent::Error { message: "transport closed".to_string() },
                             Ok(Ok(response)) => parse_stop_reason(&response),

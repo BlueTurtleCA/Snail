@@ -117,7 +117,7 @@ async fn json_emits_usage_update_lines() {
                 .unwrap_or_else(|e| panic!("invalid NDJSON line: {line:?} ({e})"))
         })
         .find(|v| v["type"] == "usage_update")
-        .expect("expected a usage_update line, got: {text:?}");
+        .unwrap_or_else(|| panic!("expected a usage_update line, got: {text:?}"));
     assert_eq!(usage["used"], 1200);
     assert_eq!(usage["size"], 16000);
     // The scripted update carries no cost, so the line must omit it.

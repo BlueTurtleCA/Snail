@@ -132,7 +132,7 @@ async fn usage_update_is_parsed_with_cost() {
             } => Some((used, size, cost)),
             _ => None,
         })
-        .expect("expected a usage_update event, got: {events:?}");
+        .unwrap_or_else(|| panic!("expected a usage_update event, got: {events:?}"));
     assert_eq!(used.as_ref(), Some(&40000));
     assert_eq!(size.as_ref(), Some(&280000));
     let cost = cost.as_ref().expect("expected the cost to be parsed");

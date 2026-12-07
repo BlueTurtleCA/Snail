@@ -4,10 +4,16 @@
 //! Windows, crossterm reads console input records and the terminal injects
 //! the clipboard one key at a time — newlines included, which would submit
 //! the message mid-paste. This module detects the difference by arrival
-//! rate: pasted keys arrive microseconds apart, human typing is tens of
-//! milliseconds or more apart. A burst of rapid keys is buffered and
-//! inserted as one block; an Enter inside a burst becomes a newline instead
-//! of a submit.
+//! rate: a burst of rapid keys is buffered and inserted as one block; an
+//! Enter inside a burst becomes a newline instead of a submit.
+//!
+//! The arrival-rate signal is subtler than "pastes are instantaneous" on
+//! Windows: a real-session key log shows Windows Terminal delivering a paste
+//! in waves — events within a wave are 0–8 ms apart, but consecutive waves
+//! are separated by 27–64 ms pauses. Human typing in the same session
+//! measured 112–269 ms between keys. The threshold must therefore cover the
+//! inter-wave pauses, not just the intra-wave rate, which is why it sits
+//! well above the intra-wave rate.
 //!
 //! The gaps are measured when events are *read*, so the event loop must
 //! drain the input queue without inter-key pacing (a fixed sleep per event
@@ -16,9 +22,12 @@
 use std::time::{Duration, Instant};
 
 /// Keys arriving within this gap of the previous key are part of the same
-/// paste burst. Human typing is far slower than this; replayed pastes are
-/// essentially instantaneous.
-pub const PASTE_GAP: Duration = Duration::from_millis(12);
+/// paste burst. Windows Terminal delivers pastes in waves (events 0–8 ms
+/// apart within a wave, 27–64 ms pauses between waves, measured from a
+/// real-session key log), while human typing in the same session measured
+/// 112–269 ms between keys — so 80 ms spans the inter-wave pauses with
+/// headroom while staying below typical inter-key typing intervals.
+pub const PASTE_GAP: Duration = Duration::from_millis(80);
 
 /// Whether an event arriving `gap_ms` after the previous one continues the
 /// burst (pure, so the gap logic is unit-testable).
@@ -87,14 +96,15 @@ mod tests {
 
     #[test]
     fn gaps_within_the_limit_are_rapid() {
+        let limit = PASTE_GAP.as_millis();
         assert!(is_rapid(Some(0)));
-        assert!(is_rapid(Some(5)));
-        assert!(is_rapid(Some(11)));
+        assert!(is_rapid(Some(limit - 1)));
     }
 
     #[test]
     fn gaps_at_or_beyond_the_limit_are_not_rapid() {
-        assert!(!is_rapid(Some(12)));
+        let limit = PASTE_GAP.as_millis();
+        assert!(!is_rapid(Some(limit)));
         assert!(!is_rapid(Some(5000)));
     }
 
