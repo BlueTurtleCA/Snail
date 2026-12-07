@@ -16,7 +16,6 @@ use ratatui::prelude::CrosstermBackend;
 use tokio::task::JoinHandle;
 
 use crate::acp::{AcpClient, PromptEvent, PromptStream, SteeringOutcome};
-use crate::config::Config;
 use crate::mcp::tools::{PromptAnswer, PromptHub};
 use crate::sessions::{ResumeTarget, SessionEntry, SessionLog, age_label, now_ms, resolve_resume};
 
@@ -83,7 +82,6 @@ impl GitTicker {
 /// answered through the hub.
 pub async fn run_tui(
     client: &AcpClient,
-    config: &Config,
     app: &mut App,
     session_log: &mut SessionLog,
     prompt_hub: &PromptHub,
@@ -93,26 +91,11 @@ pub async fn run_tui(
     let mut terminal = Terminal::new(CrosstermBackend::new(&mut stdout))
         .map_err(|e| TuiError::Terminal(e.to_string()))?;
 
-    let workspace = config.workspace.to_string_lossy().to_string();
-
     // Ensure a session exists (the caller usually creates it beforehand).
     // The session is only added to the log once it has a prompt, so blank
     // sessions never show up in /resume.
     if app.session_id.is_none() {
-        match client.new_session(&workspace).await {
-            Ok(info) => {
-                app.set_session(&info.session_id);
-                app.set_config_options(info.config_options);
-            }
-            Err(err) => {
-                app.push_line(Line::System {
-                    text: format!("session/new failed: {err}"),
-                    error: true,
-                });
-                app.error = Some(format!("session/new failed: {err}"));
-                app.status = "error".to_string();
-            }
-        }
+        create_session(client, app).await;
     }
 
     // Hint at resumable sessions for this workspace (the log is snail-side;
@@ -455,15 +438,58 @@ fn cancel_prompt(app: &mut App, hub: &PromptHub) {
     });
 }
 
+/// The navigation keys shared by the list-style overlays (the MCP prompt
+/// and the model/reasoning selector): cancel, cursor movement and digit
+/// jumps. Enter is left to each overlay — its confirm semantics differ.
+enum ListNav {
+    Cancel,
+    Up,
+    Down,
+    Digit(u8),
+}
+
+/// Maps a key to its [`ListNav`] action, when it carries one.
+fn list_nav_key(key: &KeyEvent) -> Option<ListNav> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
+    match key.code {
+        KeyCode::Esc => Some(ListNav::Cancel),
+        KeyCode::Char('c') if ctrl => Some(ListNav::Cancel),
+        KeyCode::Up => Some(ListNav::Up),
+        KeyCode::Down => Some(ListNav::Down),
+        KeyCode::Char(digit @ '1'..='9') if plain => Some(ListNav::Digit(digit as u8)),
+        _ => None,
+    }
+}
+
 fn handle_prompt_key(key: KeyEvent, app: &mut App, hub: &PromptHub) {
     if app.prompt.is_none() {
+        return;
+    }
+    if let Some(nav) = list_nav_key(&key) {
+        match nav {
+            ListNav::Cancel => cancel_prompt(app, hub),
+            ListNav::Up => {
+                if let Some(overlay) = app.prompt.as_mut() {
+                    overlay.move_up();
+                }
+            }
+            ListNav::Down => {
+                if let Some(overlay) = app.prompt.as_mut() {
+                    overlay.move_down();
+                }
+            }
+            ListNav::Digit(digit) => {
+                if let Some(overlay) = app.prompt.as_mut() {
+                    overlay.select_digit(digit);
+                }
+            }
+        }
         return;
     }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
     match key.code {
-        KeyCode::Esc => cancel_prompt(app, hub),
-        KeyCode::Char('c') if ctrl => cancel_prompt(app, hub),
         KeyCode::Enter if !ctrl && !key.modifiers.contains(KeyModifiers::SHIFT) => {
             let Some(answer) = app.prompt.as_mut().and_then(|o| o.submit()) else {
                 return;
@@ -480,21 +506,6 @@ fn handle_prompt_key(key: KeyEvent, app: &mut App, hub: &PromptHub) {
             };
             hub.answer(id, answer);
             app.note_user_message(&echo);
-        }
-        KeyCode::Up => {
-            if let Some(overlay) = app.prompt.as_mut() {
-                overlay.move_up();
-            }
-        }
-        KeyCode::Down => {
-            if let Some(overlay) = app.prompt.as_mut() {
-                overlay.move_down();
-            }
-        }
-        KeyCode::Char(digit @ '1'..='9') if plain => {
-            if let Some(overlay) = app.prompt.as_mut() {
-                overlay.select_digit(digit as u8);
-            }
         }
         KeyCode::Backspace => {
             if let Some(overlay) = app.prompt.as_mut().filter(|o| o.accepts_text()) {
@@ -909,6 +920,31 @@ async fn cancel_in_flight_turn(
         app.turning = false;
     }
 }
+/// Creates a fresh session and installs it in the app (id + advertised
+/// config options). On failure the error is reported in the viewport and the
+/// status bar. Returns the new session id when the session was created, so
+/// the caller can tell success from failure (the app keeps whatever session
+/// it had on failure).
+async fn create_session(client: &AcpClient, app: &mut App) -> Option<String> {
+    let workspace = app.workspace.to_string_lossy().to_string();
+    match client.new_session(&workspace).await {
+        Ok(info) => {
+            app.set_session(&info.session_id);
+            app.set_config_options(info.config_options);
+            Some(info.session_id)
+        }
+        Err(err) => {
+            app.push_line(Line::System {
+                text: format!("session/new failed: {err}"),
+                error: true,
+            });
+            app.error = Some(format!("session/new failed: {err}"));
+            app.status = "error".to_string();
+            None
+        }
+    }
+}
+
 /// Handles a slash command decision.
 async fn handle_slash(
     client: &AcpClient,
@@ -923,25 +959,14 @@ async fn handle_slash(
             // Cancel any in-flight turn first (drop its stream so the stale
             // pump cannot emit into the new session).
             cancel_in_flight_turn(client, app, stream).await;
-            // Start a fresh session.
-            let workspace = app.workspace.to_string_lossy().to_string();
-            match client.new_session(&workspace).await {
-                Ok(info) => {
-                    app.reset_conversation();
-                    app.set_session(&info.session_id);
-                    app.set_config_options(info.config_options);
-                    app.push_line(Line::System {
-                        text: format!("new session {}", info.session_id),
-                        error: false,
-                    });
-                }
-                Err(err) => {
-                    app.push_line(Line::System {
-                        text: format!("session/new failed: {err}"),
-                        error: true,
-                    });
-                    app.error = Some(format!("session/new failed: {err}"));
-                }
+            // Start a fresh session (the conversation resets with it; a
+            // failed `session/new` keeps the current one untouched).
+            if let Some(session_id) = create_session(client, app).await {
+                app.reset_conversation();
+                app.push_line(Line::System {
+                    text: format!("new session {session_id}"),
+                    error: false,
+                });
             }
             Ok(false)
         }
@@ -1055,15 +1080,13 @@ async fn handle_slash(
             forget_all_sessions(client, session_log, app).await;
             Ok(false)
         }
-        SlashAction::SelectModel(value) => {
-            apply_config_option(client, app, MODEL_OPTION_ID, &value).await?;
+        SlashAction::SelectConfig(id, value) => {
+            apply_config_option(client, app, &id, &value).await?;
             // A model pick chains into the reasoning-level selector (the
             // GitHub CLI flow), when the agent advertises one.
-            open_reasoning_selector_if_available(app);
-            Ok(false)
-        }
-        SlashAction::SelectReasoning(value) => {
-            apply_config_option(client, app, REASONING_OPTION_ID, &value).await?;
+            if id == MODEL_OPTION_ID {
+                open_reasoning_selector_if_available(app);
+            }
             Ok(false)
         }
         SlashAction::None => Ok(false),
@@ -1130,15 +1153,29 @@ async fn handle_config_selector_key(
     client: &AcpClient,
     app: &mut App,
 ) -> Result<bool, TuiError> {
+    if let Some(nav) = list_nav_key(&key) {
+        match nav {
+            ListNav::Cancel => app.close_config_selector(),
+            ListNav::Up => {
+                if let Some(selector) = app.config_selector.as_mut() {
+                    selector.move_up();
+                }
+            }
+            ListNav::Down => {
+                if let Some(selector) = app.config_selector.as_mut() {
+                    selector.move_down();
+                }
+            }
+            ListNav::Digit(digit) => {
+                if let Some(selector) = app.config_selector.as_mut() {
+                    selector.select_digit(digit);
+                }
+            }
+        }
+        return Ok(false);
+    }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
     match key.code {
-        KeyCode::Esc => {
-            app.close_config_selector();
-        }
-        KeyCode::Char('c') if ctrl => {
-            app.close_config_selector();
-        }
         KeyCode::Enter if !ctrl && !key.modifiers.contains(KeyModifiers::SHIFT) => {
             let Some(value) = app
                 .config_selector
@@ -1159,21 +1196,6 @@ async fn handle_config_selector_key(
             apply_config_option(client, app, &config_id, &value).await?;
             if config_id == MODEL_OPTION_ID {
                 open_reasoning_selector_if_available(app);
-            }
-        }
-        KeyCode::Up => {
-            if let Some(selector) = app.config_selector.as_mut() {
-                selector.move_up();
-            }
-        }
-        KeyCode::Down => {
-            if let Some(selector) = app.config_selector.as_mut() {
-                selector.move_down();
-            }
-        }
-        KeyCode::Char(digit @ '1'..='9') if plain => {
-            if let Some(selector) = app.config_selector.as_mut() {
-                selector.select_digit(digit as u8);
             }
         }
         _ => {}

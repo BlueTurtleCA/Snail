@@ -185,11 +185,11 @@ fn parse_ahead_behind(counts: &str) -> Option<(u32, u32)> {
     Some((behind, ahead))
 }
 
-/// The status-bar rendering: one span per token, space-separated, with a
-/// leading space dividing it from the left-hand status text. Tokens shown:
+/// The status-bar rendering: one span per token, space-separated, starting
+/// with a dimmed `Git: ` label. Tokens shown:
 ///
 /// ```text
-///  main ✓2 *3 ?1 !1 +120/-45 ↑2 ↓1
+/// Git: main ✓2 *3 ?1 !1 +120/-45 ↑2 ↓1
 /// ```
 ///
 /// - branch (cyan), or `@<hash>` when detached (yellow)
@@ -198,7 +198,7 @@ fn parse_ahead_behind(counts: &str) -> Option<(u32, u32)> {
 /// - `+A/-D` lines changed vs HEAD (dark gray)
 /// - `↑A` commits ahead (cyan), `↓B` commits behind (yellow)
 pub fn status_spans(summary: &GitSummary) -> Vec<Span<'static>> {
-    let mut spans = vec![Span::raw(" ")];
+    let mut spans = vec![Span::styled("Git: ", Color::DarkGray)];
 
     // Branch, or the short hash when detached.
     let (label, color) = match summary.branch.as_deref() {
@@ -333,7 +333,7 @@ mod tests {
             behind: Some(1),
             ..Default::default()
         };
-        assert_eq!(text(&summary), " main !1 ✓2 ?1 +120/-45 ↑3 ↓1");
+        assert_eq!(text(&summary), "Git: main !1 ✓2 ?1 +120/-45 ↑3 ↓1");
     }
 
     #[test]
@@ -342,7 +342,7 @@ mod tests {
             branch: Some("main".to_string()),
             ..Default::default()
         };
-        assert_eq!(text(&summary), " main");
+        assert_eq!(text(&summary), "Git: main");
     }
 
     #[test]
@@ -353,7 +353,7 @@ mod tests {
             behind: Some(0),
             ..Default::default()
         };
-        assert_eq!(text(&summary), " main");
+        assert_eq!(text(&summary), "Git: main");
     }
 
     #[test]
@@ -362,7 +362,7 @@ mod tests {
             head: Some("a1b2c3d".to_string()),
             ..Default::default()
         };
-        assert_eq!(text(&summary), " @a1b2c3d");
+        assert_eq!(text(&summary), "Git: @a1b2c3d");
     }
 
     #[test]
@@ -373,6 +373,9 @@ mod tests {
         };
         let rendered = text(&summary);
         assert!(rendered.ends_with('…'), "missing ellipsis: {rendered}");
-        assert_eq!(rendered.chars().count(), 1 + BRANCH_LABEL_MAX);
+        assert_eq!(
+            rendered.chars().count(),
+            "Git: ".chars().count() + BRANCH_LABEL_MAX
+        );
     }
 }

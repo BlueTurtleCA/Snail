@@ -185,6 +185,35 @@ fn thought_header_text(collapsed: bool, duration_ms: Option<u64>, live_ms: Optio
     format!("{chevron} Thinking{suffix}")
 }
 
+/// Re-stamps the header of every open (duration-less) thought block in a
+/// cached layout for a new `live_ms` — the only part of a layout that
+/// changes while the live thought timer ticks, so the rest of the cache
+/// stays valid.
+fn restamp_open_thoughts(rows: &mut [DisplayRow], lines: &[Line], live_ms: Option<u64>) {
+    for (i, line) in lines.iter().enumerate() {
+        let Line::Thought {
+            collapsed,
+            duration_ms,
+            ..
+        } = line
+        else {
+            continue;
+        };
+        if duration_ms.is_some() {
+            continue;
+        }
+        for row in rows.iter_mut() {
+            if row.line_idx == Some(i) && row.kind == RowKind::ThoughtHeader {
+                *row = DisplayRow::plain(
+                    Some(i),
+                    RowKind::ThoughtHeader,
+                    thought_header_text(*collapsed, None, live_ms),
+                );
+            }
+        }
+    }
+}
+
 /// Wrapped lines with trailing blank rows dropped. Blank rows *inside* the
 /// text (paragraph breaks) are preserved.
 fn wrapped_lines_keep_paragraphs(text: &str, width: usize) -> Vec<String> {
@@ -199,6 +228,24 @@ fn wrapped_lines_keep_paragraphs(text: &str, width: usize) -> Vec<String> {
 fn body_rows(rows: &mut Vec<DisplayRow>, line_idx: usize, kind: RowKind, text: &str, width: usize) {
     for wrapped in wrapped_lines_keep_paragraphs(text, width) {
         rows.push(DisplayRow::plain(Some(line_idx), kind, wrapped));
+    }
+}
+
+/// Pushes one body row per wrapped segment of `text`, each indented two
+/// columns (the collapsible-block body indent).
+fn push_wrapped_body(
+    rows: &mut Vec<DisplayRow>,
+    line_idx: usize,
+    kind: RowKind,
+    text: &str,
+    body_width: usize,
+) {
+    for wrapped in wrap_text(text, body_width) {
+        rows.push(DisplayRow::plain(
+            Some(line_idx),
+            kind,
+            format!("  {wrapped}"),
+        ));
     }
 }
 
@@ -331,14 +378,8 @@ fn tool_call_rows(rows: &mut Vec<DisplayRow>, line_idx: usize, line: &Line, widt
                 body.push(text);
             }
         }
-        for text in body {
-            for wrapped in wrap_text(&text, body_width) {
-                rows.push(DisplayRow::plain(
-                    Some(line_idx),
-                    RowKind::ToolCallBody,
-                    format!("  {wrapped}"),
-                ));
-            }
+        for text in &body {
+            push_wrapped_body(rows, line_idx, RowKind::ToolCallBody, text, body_width);
         }
         push_tool_content_rows(rows, line_idx, content, body_width);
     }
@@ -371,13 +412,7 @@ fn push_tool_content_rows(
                     } else {
                         text_line.to_string()
                     };
-                    for wrapped in wrap_text(&label, body_width) {
-                        rows.push(DisplayRow::plain(
-                            Some(line_idx),
-                            RowKind::ToolCallBody,
-                            format!("  {wrapped}"),
-                        ));
-                    }
+                    push_wrapped_body(rows, line_idx, RowKind::ToolCallBody, &label, body_width);
                 }
             }
             ToolContent::Diff {
@@ -385,13 +420,13 @@ fn push_tool_content_rows(
                 old_text,
                 new_text,
             } => {
-                for wrapped in wrap_text(&format!("diff: {path}"), body_width) {
-                    rows.push(DisplayRow::plain(
-                        Some(line_idx),
-                        RowKind::ToolCallBody,
-                        format!("  {wrapped}"),
-                    ));
-                }
+                push_wrapped_body(
+                    rows,
+                    line_idx,
+                    RowKind::ToolCallBody,
+                    &format!("diff: {path}"),
+                    body_width,
+                );
                 push_diff_rows(
                     rows,
                     line_idx,
@@ -509,13 +544,7 @@ fn push_diff_line(
     text: &str,
     kind: RowKind,
 ) {
-    for wrapped in wrap_text(&format!("{prefix}{text}"), body_width) {
-        rows.push(DisplayRow::plain(
-            Some(line_idx),
-            kind,
-            format!("  {wrapped}"),
-        ));
-    }
+    push_wrapped_body(rows, line_idx, kind, &format!("{prefix}{text}"), body_width);
 }
 
 /// Strips the line terminator `similar` keeps on each change value (line
@@ -525,8 +554,18 @@ fn strip_line_end(line: &str) -> &str {
     without_lf.strip_suffix('\r').unwrap_or(without_lf)
 }
 
+/// The cached layout: the rendered rows for one width, laid out with one
+/// `live_ms` value. Every mutation that changes the rows drops the cache
+/// (see [`Viewport::invalidate`]), so a hit is always current.
+#[derive(Debug, Clone)]
+struct LayoutCache {
+    width: usize,
+    live_ms: Option<u64>,
+    rows: Vec<DisplayRow>,
+}
+
 /// The scrollable, bounded message viewport.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Viewport {
     lines: Vec<Line>,
     /// Display-row offset from the bottom (0 = pinned to the newest content).
@@ -536,6 +575,9 @@ pub struct Viewport {
     /// Whether assistant lines render through the Markdown layout (`Ctrl+G`
     /// toggles this; raw mode shows the agent's verbatim text).
     markdown: bool,
+    /// The cached `display_rows` output (interior mutability so the
+    /// per-frame renderer can hit the cache through `&self`).
+    layout: std::cell::RefCell<Option<LayoutCache>>,
 }
 
 impl Default for Viewport {
@@ -551,12 +593,19 @@ impl Viewport {
             scroll: 0,
             limit: limit.max(1),
             markdown: true,
+            layout: std::cell::RefCell::new(None),
         }
     }
 
     /// Sets whether assistant lines render as Markdown.
     pub fn set_markdown(&mut self, markdown: bool) {
         self.markdown = markdown;
+        self.invalidate();
+    }
+
+    /// Drops the cached layout (call after any mutation that changes rows).
+    fn invalidate(&mut self) {
+        *self.layout.borrow_mut() = None;
     }
 
     /// Whether assistant lines render as Markdown.
@@ -575,9 +624,11 @@ impl Viewport {
         let old_total = self.row_count(width);
         let pinned = self.is_pinned();
         self.lines.push(line);
-        while self.lines.len() > self.limit {
-            self.lines.remove(0);
+        let overflow = self.lines.len().saturating_sub(self.limit);
+        if overflow > 0 {
+            self.lines.drain(..overflow);
         }
+        self.invalidate();
         if pinned {
             self.scroll = 0;
         } else {
@@ -646,6 +697,30 @@ impl Viewport {
     /// (its header shows it live; sealed blocks show their stamped duration).
     pub fn display_rows(&self, width: usize, live_ms: Option<u64>) -> Vec<DisplayRow> {
         let wrap_width = width.max(1);
+        if let Some(cached) = self.layout.borrow().as_ref() {
+            if cached.width == wrap_width {
+                if cached.live_ms == live_ms {
+                    return cached.rows.clone();
+                }
+                // Only the live thought timer differs from the cached
+                // layout: re-stamp the open thought's header instead of a
+                // full re-layout.
+                let mut rows = cached.rows.clone();
+                restamp_open_thoughts(&mut rows, &self.lines, live_ms);
+                return rows;
+            }
+        }
+        let rows = self.layout_rows(wrap_width, live_ms);
+        *self.layout.borrow_mut() = Some(LayoutCache {
+            width: wrap_width,
+            live_ms,
+            rows: rows.clone(),
+        });
+        rows
+    }
+
+    /// The full layout for `wrap_width` columns (no cache involved).
+    fn layout_rows(&self, wrap_width: usize, live_ms: Option<u64>) -> Vec<DisplayRow> {
         let mut rows = Vec::new();
         for (i, line) in self.lines.iter().enumerate() {
             if i > 0 {
@@ -684,8 +759,14 @@ impl Viewport {
         rows
     }
 
-    /// Number of rendered rows for `width` columns.
+    /// Number of rendered rows for `width` columns (served from the layout
+    /// cache when it matches).
     pub fn row_count(&self, width: usize) -> usize {
+        if let Some(cached) = self.layout.borrow().as_ref() {
+            if cached.width == width.max(1) {
+                return cached.rows.len();
+            }
+        }
         self.display_rows(width, None).len()
     }
 
@@ -698,6 +779,7 @@ impl Viewport {
         {
             if slot.is_none() {
                 *slot = Some(duration_ms);
+                self.invalidate();
             }
         }
     }
@@ -723,6 +805,7 @@ impl Viewport {
             }
             _ => return,
         }
+        self.invalidate();
         if !pinned {
             self.preserve_scroll(old_total, width);
         }
@@ -774,6 +857,7 @@ impl Viewport {
                 *content_slot = content;
             }
         }
+        self.invalidate();
         if !pinned {
             let new_total = self.row_count(width);
             if new_total > old_total {
@@ -796,6 +880,7 @@ impl Viewport {
                 *slot = collapsed;
             }
         }
+        self.invalidate();
         if !pinned {
             self.preserve_scroll(old_total, width);
         }
@@ -822,6 +907,7 @@ impl Viewport {
                 _ => unreachable!("guarded by kind match"),
             }
         }
+        self.invalidate();
         if !self.is_pinned() {
             let new_total = self.row_count(width);
             if new_total > old_total {
@@ -844,18 +930,17 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
             lines.push(String::new());
             continue;
         }
-        let mut remaining = logical.to_string();
+        // Slice walk (no clones per segment): `remaining` borrows from
+        // `logical` for the whole loop.
+        let mut remaining = logical;
         while remaining.chars().count() > width {
-            let cut = match remaining
+            // The byte offset just past the first `width` chars (the start
+            // of the next one, or the end of the string).
+            let cut = remaining
                 .char_indices()
-                .filter(|(i, _)| *i <= width)
-                .map(|(i, c)| i + c.len_utf8())
-                .collect::<Vec<_>>()
-                .last()
-            {
-                Some(b) => *b,
-                None => remaining.len(),
-            };
+                .nth(width)
+                .map(|(i, _)| i)
+                .unwrap_or(remaining.len());
             // Prefer the last whitespace in the first `width` chars.
             let head = &remaining[..cut];
             let whitespace_break = head
@@ -864,9 +949,9 @@ pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
                 .filter(|&i| i < cut);
             let break_at = whitespace_break.unwrap_or(cut);
             lines.push(remaining[..break_at].trim_end().to_string());
-            remaining = remaining[break_at..].trim_start().to_string();
+            remaining = remaining[break_at..].trim_start();
         }
-        lines.push(remaining);
+        lines.push(remaining.to_string());
     }
     lines
 }

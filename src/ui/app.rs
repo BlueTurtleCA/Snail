@@ -68,13 +68,11 @@ pub enum SlashAction {
     ForgetSession(Option<String>),
     /// Forget every session recorded for the current workspace.
     ForgetAllSessions,
-    /// Set the model config option directly (the argument was validated
-    /// against the advertised options). The caller applies it via
-    /// `session/set_config_option` and chains into the reasoning selector.
-    SelectModel(String),
-    /// Set the reasoning-level config option directly (the argument was
-    /// validated against the advertised options).
-    SelectReasoning(String),
+    /// Set a config option directly (`config_id`, `value` — the argument was
+    /// validated against the advertised options). The caller applies it via
+    /// `session/set_config_option`; a model pick chains into the reasoning
+    /// selector.
+    SelectConfig(String, String),
 }
 
 /// Parses a slash command from raw input text. Returns `None` for ordinary
@@ -124,6 +122,19 @@ pub fn parse_slash(text: &str) -> Option<SlashCommand> {
     Some(command)
 }
 
+/// Moves a list cursor by `delta`, wrapping around a list of `count` items
+/// (shared by the prompt overlay's choice cursor and the config selector's
+/// value cursor).
+fn wrapped_cursor(cursor: usize, count: usize, delta: isize) -> usize {
+    (cursor as isize + delta).rem_euclid(count as isize) as usize
+}
+
+/// The 0-based list index a 1-based digit key selects, when it is one
+/// (digits `1`-`9` only).
+fn digit_index(digit: u8) -> Option<usize> {
+    digit.checked_sub(1).map(usize::from)
+}
+
 /// An MCP prompt being presented to the user (`user_prompt` /
 /// `multiple_choice`): a modal overlay with its own input buffer and choice
 /// cursor. The TUI resolves the prompt through the [`PromptHub`] once the
@@ -161,8 +172,7 @@ impl PromptOverlay {
         if self.freeform_active || self.request.options.is_empty() {
             return;
         }
-        let count = self.choice_count();
-        self.cursor = (self.cursor + count - 1) % count;
+        self.cursor = wrapped_cursor(self.cursor, self.choice_count(), -1);
     }
 
     /// Moves the choice cursor down (wrapping). No-op while typing text.
@@ -170,7 +180,7 @@ impl PromptOverlay {
         if self.freeform_active || self.request.options.is_empty() {
             return;
         }
-        self.cursor = (self.cursor + 1) % self.choice_count();
+        self.cursor = wrapped_cursor(self.cursor, self.choice_count(), 1);
     }
 
     /// Highlights the 1-based digit's option. No-op while typing text or for
@@ -179,8 +189,7 @@ impl PromptOverlay {
         if self.freeform_active {
             return;
         }
-        let index = usize::from(digit) - 1;
-        if index < self.request.options.len() {
+        if let Some(index) = digit_index(digit).filter(|i| *i < self.request.options.len()) {
             self.cursor = index;
         }
     }
@@ -245,26 +254,26 @@ impl ConfigSelector {
 
     /// Moves the cursor up (wrapping).
     pub fn move_up(&mut self) {
-        if self.option.options.is_empty() {
+        let count = self.option.options.len();
+        if count == 0 {
             return;
         }
-        let count = self.option.options.len();
-        self.cursor = (self.cursor + count - 1) % count;
+        self.cursor = wrapped_cursor(self.cursor, count, -1);
     }
 
     /// Moves the cursor down (wrapping).
     pub fn move_down(&mut self) {
-        if self.option.options.is_empty() {
+        let count = self.option.options.len();
+        if count == 0 {
             return;
         }
-        self.cursor = (self.cursor + 1) % self.option.options.len();
+        self.cursor = wrapped_cursor(self.cursor, count, 1);
     }
 
     /// Highlights the 1-based digit's value. No-op for digits past the
     /// option list.
     pub fn select_digit(&mut self, digit: u8) {
-        let index = usize::from(digit) - 1;
-        if index < self.option.options.len() {
+        if let Some(index) = digit_index(digit).filter(|i| *i < self.option.options.len()) {
             self.cursor = index;
         }
     }
@@ -666,8 +675,12 @@ impl App {
             SlashCommand::Resume(id) => SlashAction::ResumeSession(id.clone()),
             SlashCommand::Forget(id) => SlashAction::ForgetSession(id.clone()),
             SlashCommand::ForgetAll => SlashAction::ForgetAllSessions,
-            SlashCommand::Model(name) => self.model_action(name.as_deref()),
-            SlashCommand::Reasoning(level) => self.reasoning_action(level.as_deref()),
+            SlashCommand::Model(name) => {
+                self.config_action(MODEL_OPTION_ID, "model", name.as_deref())
+            }
+            SlashCommand::Reasoning(level) => {
+                self.config_action(REASONING_OPTION_ID, "reasoning level", level.as_deref())
+            }
             SlashCommand::Unknown(name) => {
                 self.push_line(Line::System {
                     text: format!("unknown command /{name} - try /help"),
@@ -678,59 +691,28 @@ impl App {
         }
     }
 
-    /// `/model [name]`: without a name, opens the selector overlay; with
-    /// one, validates it against the advertised model options and returns
-    /// the direct-set action. Reports (and does nothing) when the agent
-    /// advertises no model selector.
-    fn model_action(&mut self, name: Option<&str>) -> SlashAction {
-        let Some(option) = self.config_option(MODEL_OPTION_ID) else {
+    /// The shared body of `/model [name]` and `/reason [level]`: without an
+    /// argument, opens the selector overlay; with one, validates it against
+    /// the advertised option values and returns the direct-set action.
+    /// Reports (and does nothing) when the agent advertises no such
+    /// selector. `label` names the option in the reports (`model`,
+    /// `reasoning level`).
+    fn config_action(&mut self, option_id: &str, label: &str, arg: Option<&str>) -> SlashAction {
+        let Some(option) = self.config_option(option_id) else {
             self.push_line(Line::System {
-                text: "the agent offers no model selection".to_string(),
+                text: format!("the agent offers no {label} selection"),
                 error: true,
             });
             return SlashAction::None;
         };
-        match name {
-            Some(name) if option.options.iter().any(|o| o.value == name) => {
-                SlashAction::SelectModel(name.to_string())
+        match arg {
+            Some(arg) if option.options.iter().any(|o| o.value == arg) => {
+                SlashAction::SelectConfig(option_id.to_string(), arg.to_string())
             }
-            Some(name) => {
+            Some(arg) => {
                 let valid: Vec<&str> = option.options.iter().map(|o| o.value.as_str()).collect();
                 self.push_line(Line::System {
-                    text: format!("unknown model '{name}' - available: {}", valid.join(", ")),
-                    error: true,
-                });
-                SlashAction::None
-            }
-            None => {
-                self.open_config_selector(option.clone());
-                SlashAction::None
-            }
-        }
-    }
-
-    /// `/reason [level]`: the reasoning-level twin of [`model_action`]
-    /// (the agent advertises the selector only when reasoning levels are
-    /// configured).
-    fn reasoning_action(&mut self, level: Option<&str>) -> SlashAction {
-        let Some(option) = self.config_option(REASONING_OPTION_ID) else {
-            self.push_line(Line::System {
-                text: "the agent offers no reasoning-level selection".to_string(),
-                error: true,
-            });
-            return SlashAction::None;
-        };
-        match level {
-            Some(level) if option.options.iter().any(|o| o.value == level) => {
-                SlashAction::SelectReasoning(level.to_string())
-            }
-            Some(level) => {
-                let valid: Vec<&str> = option.options.iter().map(|o| o.value.as_str()).collect();
-                self.push_line(Line::System {
-                    text: format!(
-                        "unknown reasoning level '{level}' - available: {}",
-                        valid.join(", ")
-                    ),
+                    text: format!("unknown {label} '{arg}' - available: {}", valid.join(", ")),
                     error: true,
                 });
                 SlashAction::None
@@ -2087,7 +2069,7 @@ mod tests {
         app.set_config_options(config_options());
         assert_eq!(
             app.slash_action(&SlashCommand::Model(Some("gpt-5".into()))),
-            SlashAction::SelectModel("gpt-5".to_string())
+            SlashAction::SelectConfig(MODEL_OPTION_ID.to_string(), "gpt-5".to_string())
         );
         assert!(app.config_selector.is_none());
     }
@@ -2130,7 +2112,7 @@ mod tests {
         assert!(
             texts
                 .iter()
-                .any(|t| t.contains("no reasoning-level selection")),
+                .any(|t| t.contains("no reasoning level selection")),
             "got: {texts:?}"
         );
     }
@@ -2141,7 +2123,7 @@ mod tests {
         app.set_config_options(config_options());
         assert_eq!(
             app.slash_action(&SlashCommand::Reasoning(Some("high".into()))),
-            SlashAction::SelectReasoning("high".to_string())
+            SlashAction::SelectConfig(REASONING_OPTION_ID.to_string(), "high".to_string())
         );
         assert_eq!(
             app.slash_action(&SlashCommand::Reasoning(Some("ultra".into()))),

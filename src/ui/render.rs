@@ -259,11 +259,23 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-/// The visible viewport rows with their screen coordinates (shared by the
-/// renderer and the mouse hit-test). Returns the top padding (the number of
-/// blank rows above the content), the visible (row, logical display row)
-/// pairs, and the index of the first visible row in the full row list.
-fn viewport_geometry(app: &App, area: Rect) -> (usize, Vec<(u16, DisplayRow)>, usize) {
+/// Everything the renderer and the mouse hit-test need from the viewport,
+/// computed in a single `display_rows` pass (shared by [`render_viewport`]
+/// and [`collapsible_header_at`], so neither lays the viewport out twice).
+struct ViewportFrame {
+    /// The number of blank rows above the content (bottom anchoring).
+    pad: usize,
+    /// The visible (screen row, logical display row) pairs.
+    visible: Vec<(u16, DisplayRow)>,
+    /// The sticky header to pin at the top of the viewport (if any): when
+    /// the topmost visible row is the body of an expanded thought or
+    /// tool-call block whose header has scrolled above the window, that
+    /// block's header row, so the user can always click it to collapse the
+    /// block.
+    sticky: Option<DisplayRow>,
+}
+
+fn viewport_frame(app: &App, area: Rect) -> ViewportFrame {
     let width = area.width as usize;
     let height = area.height as usize;
     let rows = app.viewport.display_rows(
@@ -276,24 +288,26 @@ fn viewport_geometry(app: &App, area: Rect) -> (usize, Vec<(u16, DisplayRow)>, u
     let start = end.saturating_sub(height);
 
     let pad = height.saturating_sub(end - start);
-    let mut out = Vec::new();
+    let mut visible = Vec::new();
     for (k, row) in rows[start..end].iter().enumerate() {
-        out.push((area.y + pad as u16 + k as u16, row.clone()));
+        visible.push((area.y + pad as u16 + k as u16, row.clone()));
     }
-    (pad, out, start)
+    let sticky = if app.welcome || pad > 0 {
+        None
+    } else {
+        sticky_header(visible.first().map(|(_, row)| row), &rows[..start])
+    };
+    ViewportFrame {
+        pad,
+        visible,
+        sticky,
+    }
 }
 
-/// The collapsible header to pin at the top of the viewport (a "sticky"
-/// header), if any: when the topmost visible row is the body of an expanded
-/// thought or tool-call block whose header has scrolled above the window,
-/// that block's header row is returned so the user can always click it to
-/// collapse the block.
-fn sticky_header(app: &App, area: Rect) -> Option<DisplayRow> {
-    let (pad, geometry, start) = viewport_geometry(app, area);
-    if app.welcome || pad > 0 {
-        return None;
-    }
-    let first = &geometry.first()?.1;
+/// The sticky header for the topmost visible row (see [`ViewportFrame::sticky`]),
+/// searched in the rows that scrolled above the window.
+fn sticky_header(first: Option<&DisplayRow>, rows_above: &[DisplayRow]) -> Option<DisplayRow> {
+    let first = first?;
     let is_body = matches!(
         first.kind,
         RowKind::ThoughtBody
@@ -304,12 +318,7 @@ fn sticky_header(app: &App, area: Rect) -> Option<DisplayRow> {
     if !is_body {
         return None;
     }
-    let width = area.width as usize;
-    let rows = app.viewport.display_rows(
-        width.saturating_sub(2).max(1),
-        app.current_thought_elapsed_ms(),
-    );
-    let header = rows[..start].iter().rev().find(|row| {
+    let header = rows_above.iter().rev().find(|row| {
         row.line_idx == first.line_idx
             && matches!(row.kind, RowKind::ThoughtHeader | RowKind::ToolCallHeader)
     })?;
@@ -351,10 +360,8 @@ fn welcome_lines() -> Vec<TuiLine<'static>> {
 /// viewport (two lines down, indented four columns) and the content keeps its
 /// bottom-anchored place below.
 fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
-    let (mut pad, geometry, _start) = viewport_geometry(app, area);
-    // The sticky header replaces the topmost visible row when a block's
-    // header has scrolled off the top of the viewport.
-    let sticky = sticky_header(app, area);
+    let view = viewport_frame(app, area);
+    let mut pad = view.pad;
 
     let mut lines: Vec<TuiLine> = Vec::new();
     if app.welcome {
@@ -368,8 +375,10 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
     for _ in 0..pad {
         lines.push(TuiLine::from(""));
     }
-    let mut rows = geometry.iter();
-    if let Some(header) = &sticky {
+    let mut rows = view.visible.iter();
+    // The sticky header replaces the topmost visible row when a block's
+    // header has scrolled off the top of the viewport.
+    if let Some(header) = &view.sticky {
         lines.push(render_row_sticky_header(header, area.width as usize));
         rows.next();
     }
@@ -395,14 +404,14 @@ pub fn collapsible_header_at(
     if col < viewport_area.x || col >= viewport_area.x + viewport_area.width {
         return None;
     }
-    let (pad, geometry, _start) = viewport_geometry(app, viewport_area);
+    let view = viewport_frame(app, viewport_area);
     // A click on the sticky header row collapses the block it belongs to.
-    if let Some(sticky) = sticky_header(app, viewport_area)
-        && row == viewport_area.y.saturating_add(pad as u16)
+    if let Some(sticky) = &view.sticky
+        && row == viewport_area.y.saturating_add(view.pad as u16)
     {
         return sticky.line_idx;
     }
-    for (y, row_) in &geometry {
+    for (y, row_) in &view.visible {
         if *y == row
             && (row_.kind == RowKind::ThoughtHeader || row_.kind == RowKind::ToolCallHeader)
         {
@@ -792,6 +801,46 @@ fn render_plan_tab(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
+/// The modal geometry shared by all overlays: the box width (clamped to the
+/// framed area) and the content width inside the border and one column of
+/// padding per side.
+fn modal_geometry(framed: Rect) -> (u16, usize) {
+    let width = framed.width.saturating_sub(6).clamp(12, 72);
+    let content_width = width.saturating_sub(4).max(4) as usize;
+    (width, content_width)
+}
+
+/// Renders a centered modal over the rest of the UI: clears the box area
+/// (a `Block` only paints its border and style, so the chat glyphs
+/// underneath would otherwise show through the modal's empty cells), draws
+/// the bordered box every overlay shares, and renders the scrolled window
+/// of `lines` (clipped to the box height).
+fn render_modal(
+    frame: &mut Frame,
+    framed: Rect,
+    title: &str,
+    lines: Vec<TuiLine<'static>>,
+    scroll: usize,
+) {
+    let (width, _content_width) = modal_geometry(framed);
+    let max_content = framed.height.saturating_sub(2).max(1) as usize;
+    let visible: Vec<TuiLine> = lines.into_iter().skip(scroll).take(max_content).collect();
+    let height = (visible.len() as u16).saturating_add(2);
+    let modal = Rect {
+        x: framed.x + framed.width.saturating_sub(width) / 2,
+        y: framed.y + framed.height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    frame.render_widget(Clear, modal);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(format!(" {title} "))
+        .style(Style::default().bg(Color::Rgb(24, 24, 24)));
+    frame.render_widget(Paragraph::new(visible).block(block), modal);
+}
+
 /// Renders the MCP prompt modal (when one is active) centered over the rest
 /// of the UI: the question, the choices (or the freeform line), and a hint.
 fn render_prompt_overlay(frame: &mut Frame, app: &App) {
@@ -799,9 +848,7 @@ fn render_prompt_overlay(frame: &mut Frame, app: &App) {
         return;
     };
     let area = framed_area(frame.area());
-    let width = area.width.saturating_sub(6).clamp(12, 72);
-    // Content width inside the border and one column of padding per side.
-    let content_width = width.saturating_sub(4).max(4) as usize;
+    let (_width, content_width) = modal_geometry(area);
 
     let selected_style = Style::default()
         .fg(Color::Cyan)
@@ -886,34 +933,7 @@ fn render_prompt_overlay(frame: &mut Frame, app: &App) {
             .min(lines.len() - max_content),
         _ => 0,
     };
-    let visible: Vec<TuiLine> = lines
-        .iter()
-        .skip(scroll)
-        .take(max_content)
-        .cloned()
-        .collect();
-
-    let height = (visible.len() as u16).saturating_add(2);
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(height) / 2;
-    let modal = Rect {
-        x,
-        y,
-        width,
-        height,
-    };
-
-    // Clear the area first: a Block only paints its border and style, so the
-    // chat glyphs underneath would otherwise stay in the buffer and show
-    // through the modal's empty cells.
-    frame.render_widget(Clear, modal);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow))
-        .title(format!(" {} ", overlay.request.tool.as_str()))
-        .style(Style::default().bg(Color::Rgb(24, 24, 24)));
-    let paragraph = Paragraph::new(visible).block(block);
-    frame.render_widget(paragraph, modal);
+    render_modal(frame, area, overlay.request.tool.as_str(), lines, scroll);
 }
 
 /// Renders the model / reasoning-level selector modal (when one is open):
@@ -924,9 +944,7 @@ fn render_config_selector(frame: &mut Frame, app: &App) {
         return;
     };
     let area = framed_area(frame.area());
-    let width = area.width.saturating_sub(6).clamp(12, 72);
-    // Content width inside the border and one column of padding per side.
-    let content_width = width.saturating_sub(4).max(4) as usize;
+    let (_width, content_width) = modal_geometry(area);
 
     let selected_style = Style::default()
         .fg(Color::Cyan)
@@ -978,29 +996,7 @@ fn render_config_selector(frame: &mut Frame, app: &App) {
 
     // The list is short; clip rather than scroll (a value list taller than
     // the terminal is out of scope).
-    let max_content = area.height.saturating_sub(2).max(1) as usize;
-    let visible: Vec<TuiLine> = lines.into_iter().take(max_content).collect();
-
-    let height = (visible.len() as u16).saturating_add(2);
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(height) / 2;
-    let modal = Rect {
-        x,
-        y,
-        width,
-        height,
-    };
-
-    // Clear the area first (as for the prompt overlay): the chat glyphs
-    // underneath would otherwise show through the modal's empty cells.
-    frame.render_widget(Clear, modal);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow))
-        .title(format!(" {} ", selector.option.name))
-        .style(Style::default().bg(Color::Rgb(24, 24, 24)));
-    let paragraph = Paragraph::new(visible).block(block);
-    frame.render_widget(paragraph, modal);
+    render_modal(frame, area, &selector.option.name, lines, 0);
 }
 
 /// The `/help` popup's command section (`(command, description)` pairs).
@@ -1041,9 +1037,7 @@ fn render_help_overlay(frame: &mut Frame, app: &App) {
         return;
     }
     let area = framed_area(frame.area());
-    let width = area.width.saturating_sub(6).clamp(12, 72);
-    // Content width inside the border and one column of padding per side.
-    let content_width = width.saturating_sub(4).max(4) as usize;
+    let (_width, content_width) = modal_geometry(area);
 
     let heading_style = Style::default()
         .fg(Color::Yellow)
@@ -1083,33 +1077,7 @@ fn render_help_overlay(frame: &mut Frame, app: &App) {
     // offset is clamped here so the stored value can never over-scroll).
     let max_content = area.height.saturating_sub(2).max(1) as usize;
     let scroll = app.help_scroll.min(lines.len().saturating_sub(max_content));
-    let visible: Vec<TuiLine> = lines
-        .iter()
-        .skip(scroll)
-        .take(max_content)
-        .cloned()
-        .collect();
-
-    let height = (visible.len() as u16).saturating_add(2);
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(height) / 2;
-    let modal = Rect {
-        x,
-        y,
-        width,
-        height,
-    };
-
-    // Clear the area first (as for the other modals): the chat glyphs
-    // underneath would otherwise show through the modal's empty cells.
-    frame.render_widget(Clear, modal);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Yellow))
-        .title(" help ")
-        .style(Style::default().bg(Color::Rgb(24, 24, 24)));
-    let paragraph = Paragraph::new(visible).block(block);
-    frame.render_widget(paragraph, modal);
+    render_modal(frame, area, "help", lines, scroll);
 }
 
 /// Pushes one `/help` section: an uppercase heading, then one line per entry
@@ -1312,7 +1280,7 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     let mut right_spans = config_spans(app);
     if !right_spans.is_empty() && app.git.is_some() {
         // Extra breathing room between the model info and the git summary
-        // (the git spans already carry one leading space: 4 in total).
+        // (the git spans start with their own `Git: ` label).
         right_spans.push(Span::raw("   "));
     }
     right_spans.extend(
@@ -1352,9 +1320,9 @@ const MODEL_LABEL_MAX: usize = 28;
 const REASONING_LABEL_MAX: usize = 12;
 
 /// The status-bar model / reasoning labels (rendered left of the git
-/// summary): the selected model (cyan) plus the reasoning level (yellow)
-/// when one other than `off` is selected. Empty when the agent advertises
-/// no model selector.
+/// summary): a dimmed `Model:` label, the selected model (cyan) plus the
+/// reasoning level (yellow) when one other than `off` is selected. Empty
+/// when the agent advertises no model selector.
 fn config_spans(app: &App) -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let Some(model) = app
@@ -1363,6 +1331,7 @@ fn config_spans(app: &App) -> Vec<Span<'static>> {
     else {
         return spans;
     };
+    spans.push(Span::styled("Model:", Color::DarkGray));
     spans.push(Span::styled(
         format!(" {}", ellipsize(&model.current_value, MODEL_LABEL_MAX)),
         Style::default().fg(Color::Cyan),
@@ -1426,7 +1395,7 @@ mod tests {
         let status = &rows[18];
         let model = status.find("gpt-5").expect("model missing");
         let reasoning = status.find("high").expect("reasoning missing");
-        let git = status.find("main").expect("git missing");
+        let git = status.find("Git:").expect("git missing");
         assert!(model < reasoning, "model must precede reasoning: {status}");
         assert!(
             reasoning < git,
@@ -1434,8 +1403,8 @@ mod tests {
         );
         let gap = &status[reasoning + "high".len()..git];
         assert_eq!(
-            gap, "    ",
-            "model/git info must be 4 spaces apart: {status}"
+            gap, "   ",
+            "model/git info must be 3 spaces apart: {status}"
         );
     }
 
@@ -2173,7 +2142,9 @@ mod tests {
         // The output is taller than the viewport, so even pinned to the
         // bottom the header sits above the visible window: the sticky header
         // shows right away.
-        let sticky = sticky_header(&app, viewport_area).expect("sticky header");
+        let sticky = viewport_frame(&app, viewport_area)
+            .sticky
+            .expect("sticky header");
         assert_eq!(sticky.line_idx, Some(0));
         assert!(sticky.text().contains("ls -la"));
 
@@ -2217,17 +2188,17 @@ mod tests {
             }
         ));
         // Collapsing removes the body, so the sticky header goes away.
-        assert!(sticky_header(&app, viewport_area).is_none());
+        assert!(viewport_frame(&app, viewport_area).sticky.is_none());
     }
 
     #[test]
     fn sticky_header_disappears_when_scrolled_back_to_the_header() {
         let area = Rect::new(0, 0, 60, 20);
         let (mut app, viewport_area) = sticky_test_app(area);
-        assert!(sticky_header(&app, viewport_area).is_some());
+        assert!(viewport_frame(&app, viewport_area).sticky.is_some());
         // Scrolling all the way up brings the header itself into view, so
         // the sticky strip is no longer needed.
         app.viewport.scroll_up(500);
-        assert!(sticky_header(&app, viewport_area).is_none());
+        assert!(viewport_frame(&app, viewport_area).sticky.is_none());
     }
 }
