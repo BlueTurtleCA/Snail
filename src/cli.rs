@@ -52,6 +52,17 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<AcpSubcommand>,
     },
+    /// Tunnel stdio MCP traffic to a running Snail MCP endpoint. Launched by
+    /// the agent via the `mcpServers` entry Snail registers in `session/new`;
+    /// not meant to be run by hand.
+    McpBridge {
+        /// Port of the Snail MCP endpoint (loopback).
+        #[arg(long, value_name = "PORT")]
+        port: u16,
+        /// Token the endpoint expects in the bridge hello line.
+        #[arg(long, value_name = "TOKEN")]
+        token: String,
+    },
 }
 
 /// Subcommands under `acp`.

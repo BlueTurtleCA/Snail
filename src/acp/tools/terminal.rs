@@ -6,6 +6,11 @@
 //!   agent re-expresses a shell command line as an explicit shell invocation
 //!   before sending (`/bin/sh -c "<line>"` on POSIX, `powershell -Command
 //!   "<line>"` on Windows) and passes the arguments through unmodified.
+//! - On Windows, children are spawned with `CREATE_NO_WINDOW` so they never
+//!   share Snail's console: the console host renders interactive prompts
+//!   (PowerShell `Read-Host`, `-Confirm` confirmations) straight to the
+//!   console device, bypassing the redirected stdio pipes — a child on the
+//!   shared console paints over the TUI.
 //! - `cwd` defaults to the session's workspace root and is confined to it
 //!   (`"path outside workspace"`). `env` is merged over the process's
 //!   environment.
@@ -58,6 +63,13 @@ const DEFAULT_KILL_GRACE: Duration = Duration::from_secs(30);
 /// exit was recorded (bounded, so a grandchild holding a pipe cannot wedge
 /// the capture task; the readers keep draining in the background regardless).
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Windows `CREATE_NO_WINDOW` process-creation flag: the child is not
+/// associated with the parent's console (a hidden console is allocated for
+/// console apps instead), so anything written through the console device —
+/// interactive prompts, progress renderers — can never reach Snail's screen.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 /// The `terminal/create` result: a string id recorded in the registry.
 const TERMINAL_PREFIX: &str = "term-";
@@ -400,6 +412,12 @@ async fn create_impl(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Keep terminal children off Snail's console (see the design notes at the
+    // top of this module): the console host renders interactive prompts
+    // straight to the console device, bypassing the pipes above — a child
+    // sharing our console would paint over the TUI.
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     for (key, value) in &env {
         cmd.env(key, value);
     }

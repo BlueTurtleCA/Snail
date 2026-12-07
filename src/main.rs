@@ -12,6 +12,7 @@ use snail::acp::{self, AcpClient, spawn_agent, spawn_argv, tools};
 use snail::cli::{AcpSubcommand, Cli, Command, PingArgs};
 use snail::config::{CliFlags, Config, ServerSpec};
 use snail::headless;
+use snail::mcp;
 use snail::ui::App;
 use snail::ui::animation;
 use snail::ui::tui::run_tui;
@@ -76,6 +77,7 @@ async fn dispatch(cli: Cli) -> i32 {
             eprintln!("error: `snail queue` is not yet implemented (Plan 05)");
             2
         }
+        Some(Command::McpBridge { port, token }) => run_mcp_bridge(port, &token).await,
         Some(Command::Acp { command }) => match command {
             None => {
                 // No acp subcommand: show acp-specific help.
@@ -198,6 +200,17 @@ async fn run_ui(cli: &Cli) -> i32 {
     app.set_agent_info(&agent_name, &agent_version, info.protocol_version);
     app.set_steering_supported(info.steering_supported);
 
+    // Advertise the MCP prompt server to the agent (interactive mode only):
+    // bind the endpoint and register the stdio bridge entry so `session/new`
+    // (and `/resume`'s `session/load`) carry it. The hub is always created —
+    // the TUI reads it for prompt overlays even when the endpoint is off.
+    let prompt_hub = mcp::tools::PromptHub::new();
+    let mcp_endpoint = if config.mcp_enabled {
+        start_mcp_endpoint(&client, prompt_hub.clone()).await
+    } else {
+        None
+    };
+
     // TUI (creates/reuses the session itself; errors are shown in the UI).
     let agent_log = server.stderr_log_path().map(|p| p.to_path_buf());
 
@@ -208,9 +221,12 @@ async fn run_ui(cli: &Cli) -> i32 {
         None => snail::sessions::SessionLog::disabled(),
     };
 
-    let ui_result = run_tui(&client, &config, &mut app, &mut session_log).await;
+    let ui_result = run_tui(&client, &config, &mut app, &mut session_log, &prompt_hub).await;
 
     // Shut down cleanly regardless.
+    if let Some(endpoint) = mcp_endpoint {
+        endpoint.shutdown().await;
+    }
     let _ = client.shutdown().await;
     let _ = server.shutdown().await;
 
@@ -338,6 +354,46 @@ fn read_stdin_prompt() -> std::io::Result<Option<String>> {
         Ok(None)
     } else {
         Ok(Some(trimmed.to_string()))
+    }
+}
+
+/// `snail mcp-bridge`: tunnel stdio MCP traffic to a running Snail MCP
+/// endpoint. The agent launches this via the `mcpServers` entry Snail
+/// registers in `session/new`; stdout carries only tunneled MCP traffic.
+async fn run_mcp_bridge(port: u16, token: &str) -> i32 {
+    match mcp::bridge::run_bridge(port, token, tokio::io::stdin(), tokio::io::stdout()).await {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("error: mcp-bridge: {err}");
+            1
+        }
+    }
+}
+
+/// Starts the MCP endpoint and registers its bridge entry with the client so
+/// `session/new` advertises it. Returns `None` (with a stderr warning) when
+/// the endpoint cannot start or the bridge command cannot be resolved.
+async fn start_mcp_endpoint(
+    client: &AcpClient,
+    hub: mcp::tools::PromptHub,
+) -> Option<mcp::server::McpEndpoint> {
+    let endpoint = match mcp::server::spawn(mcp::server::McpServer::new(hub)).await {
+        Ok(endpoint) => endpoint,
+        Err(err) => {
+            eprintln!("warning: failed to start the MCP server: {err}");
+            return None;
+        }
+    };
+    match mcp::server::bridge_entry(&endpoint) {
+        Ok(entry) => {
+            client.set_mcp_servers(vec![entry]);
+            Some(endpoint)
+        }
+        Err(err) => {
+            eprintln!("warning: failed to register the MCP server: {err}");
+            endpoint.shutdown().await;
+            None
+        }
     }
 }
 

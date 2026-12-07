@@ -28,6 +28,9 @@
 //!
 //! [jobs]
 //! concurrency = 1
+//!
+//! [mcp]
+//! enabled = true
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -55,6 +58,9 @@ pub const DEFAULT_THOUGHTS_COLLAPSED: bool = true;
 pub const DEFAULT_STARTUP_ANIMATION_MS: u64 = 2000;
 /// Default job concurrency (placeholder; Plan 05 owns the queue).
 pub const DEFAULT_JOBS_CONCURRENCY: usize = 1;
+/// Default for `[mcp] enabled`: Snail offers its MCP prompt server to the
+/// agent unless turned off.
+pub const DEFAULT_MCP_ENABLED: bool = true;
 
 /// Errors from config loading/resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +127,9 @@ pub struct Config {
     pub startup_animation_ms: u64,
     /// (Plan 05 placeholder) intended job concurrency.
     pub jobs_concurrency: usize,
+    /// Whether Snail advertises its MCP prompt server to the agent via
+    /// `session/new`'s `mcpServers` (interactive mode only).
+    pub mcp_enabled: bool,
 }
 
 /// The on-disk config file shape (all sections optional).
@@ -131,6 +140,7 @@ pub struct FileConfig {
     pub session: SessionSection,
     pub ui: UiSection,
     pub jobs: JobsSection,
+    pub mcp: McpSection,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -160,6 +170,12 @@ pub struct UiSection {
 #[serde(default)]
 pub struct JobsSection {
     pub concurrency: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct McpSection {
+    pub enabled: Option<bool>,
 }
 
 impl Config {
@@ -214,6 +230,7 @@ impl Config {
                 .startup_animation_ms
                 .unwrap_or(DEFAULT_STARTUP_ANIMATION_MS),
             jobs_concurrency: file.jobs.concurrency.unwrap_or(DEFAULT_JOBS_CONCURRENCY),
+            mcp_enabled: file.mcp.enabled.unwrap_or(DEFAULT_MCP_ENABLED),
         })
     }
 }

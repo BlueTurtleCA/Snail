@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use snail::config::{
-    CliFlags, Config, ConfigError, FileConfig, JobsSection, ServerSection, ServerSpec,
+    CliFlags, Config, ConfigError, FileConfig, JobsSection, McpSection, ServerSection, ServerSpec,
     SessionSection, UiSection,
 };
 
@@ -40,6 +40,26 @@ fn file_with_server_and_workspace(command: &str, args: &[&str], workspace: &Path
 
 fn workspace_flag(tag: &str, subdir: &str) -> PathBuf {
     fixtures::temp_dir(tag).join(subdir)
+}
+
+#[test]
+fn mcp_defaults_enabled_and_file_can_disable() {
+    let workspace = workspace_flag("ws", "mcp-ws");
+    let cli = CliFlags {
+        server_command: Some("cmd".to_string()),
+        workspace: None,
+    };
+    let config = Config::resolve(cli.clone(), env_none, FileConfig::default(), &workspace).unwrap();
+    assert!(config.mcp_enabled, "MCP registration defaults to on");
+
+    let file = FileConfig {
+        mcp: McpSection {
+            enabled: Some(false),
+        },
+        ..Default::default()
+    };
+    let config = Config::resolve(cli, env_none, file, &workspace).unwrap();
+    assert!(!config.mcp_enabled);
 }
 
 #[test]
@@ -190,6 +210,9 @@ fn file_values_loaded() {
         jobs: JobsSection {
             concurrency: Some(3),
         },
+        mcp: McpSection {
+            enabled: Some(false),
+        },
     };
     let config = Config::resolve(cli, env_none, file, &cwd).unwrap();
     assert!(!config.echo_thoughts);
@@ -198,6 +221,7 @@ fn file_values_loaded() {
     assert_eq!(config.jobs_concurrency, 3);
     assert!(!config.startup_animation);
     assert_eq!(config.startup_animation_ms, 750);
+    assert!(!config.mcp_enabled);
 }
 
 #[test]

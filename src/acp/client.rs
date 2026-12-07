@@ -11,6 +11,7 @@
 //! record the cwd; the handlers are built from the same tables.
 
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -95,6 +96,9 @@ struct AcpInner {
     session_table: SessionTable,
     terminal_registry: TerminalRegistry,
     tool_policy: crate::acp::tools::ToolPolicy,
+    /// The `mcpServers` advertised on `session/new` / `session/load` (the
+    /// client-hosted MCP server pattern; see [`AcpClient::set_mcp_servers`]).
+    mcp_servers: Mutex<Vec<Value>>,
     shut_down: AtomicBool,
 }
 
@@ -107,6 +111,7 @@ impl AcpClient {
                 session_table: SessionTable::new(),
                 terminal_registry: TerminalRegistry::new(),
                 tool_policy: crate::acp::tools::ToolPolicy::new(),
+                mcp_servers: Mutex::new(Vec::new()),
                 shut_down: AtomicBool::new(false),
             }),
         }
@@ -131,6 +136,15 @@ impl AcpClient {
     /// fs/terminal handlers enforce it.
     pub fn tool_policy(&self) -> crate::acp::tools::ToolPolicy {
         self.inner.tool_policy.clone()
+    }
+
+    /// Registers the MCP servers to advertise on `session/new` and
+    /// `session/load` (the client-hosted MCP server pattern: the agent
+    /// connects to servers the client provides). Replaces any previous list;
+    /// an empty list means "advertise nothing".
+    pub fn set_mcp_servers(&self, servers: Vec<Value>) {
+        let mut guard = self.inner.mcp_servers.lock().expect("mcp_servers lock");
+        *guard = servers;
     }
 
     /// Sends `initialize`, verifies the agent's response and returns the
@@ -197,9 +211,13 @@ impl AcpClient {
 
     /// Sends `session/new` for the given working directory. The cwd is
     /// recorded in the session table so the fs/terminal handlers can confine
-    /// paths to it.
+    /// paths to it. Any servers registered via [`AcpClient::set_mcp_servers`]
+    /// are advertised in the `mcpServers` parameter (omitted when empty).
     pub async fn new_session(&self, cwd: &str) -> Result<String, TransportError> {
-        let params = json!({"cwd": cwd});
+        let mut params = json!({"cwd": cwd});
+        if let Some(servers) = mcp_servers_param(&self.inner.mcp_servers) {
+            params["mcpServers"] = servers;
+        }
         let result = self
             .inner
             .transport
@@ -227,6 +245,11 @@ impl AcpClient {
         let mut params = json!({"sessionId": session_id});
         if let Some(cwd) = cwd {
             params["cwd"] = json!(cwd);
+        }
+        // Re-register the client-hosted MCP servers so the agent reconnects
+        // to them for the loaded session (omitted when none are set).
+        if let Some(servers) = mcp_servers_param(&self.inner.mcp_servers) {
+            params["mcpServers"] = servers;
         }
         // Subscribe BEFORE sending so no replayed update is lost.
         let mut updates = self.inner.transport.updates();
@@ -407,6 +430,17 @@ impl AcpClient {
     /// Returns true after `shutdown()` has been called.
     pub fn is_shut_down(&self) -> bool {
         self.inner.shut_down.load(Ordering::SeqCst)
+    }
+}
+
+/// The registered `mcpServers` as a JSON array, or `None` when empty (the
+/// parameter is then omitted entirely).
+fn mcp_servers_param(mcp_servers: &Mutex<Vec<Value>>) -> Option<Value> {
+    let guard = mcp_servers.lock().expect("mcp_servers lock");
+    if guard.is_empty() {
+        None
+    } else {
+        Some(Value::Array(guard.clone()))
     }
 }
 

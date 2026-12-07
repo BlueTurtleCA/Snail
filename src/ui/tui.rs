@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 
 use crate::acp::{AcpClient, PromptEvent, PromptStream, SteeringOutcome};
 use crate::config::Config;
+use crate::mcp::tools::{PromptAnswer, PromptHub};
 use crate::sessions::{ResumeTarget, SessionEntry, SessionLog, age_label, now_ms, resolve_resume};
 
 use super::app::{App, SlashAction, parse_slash};
@@ -77,12 +78,15 @@ impl GitTicker {
     }
 }
 
-/// Runs the interactive TUI against an initialized client.
+/// Runs the interactive TUI against an initialized client. `prompt_hub` is
+/// the MCP prompt hub: pending prompts are presented as modal overlays and
+/// answered through the hub.
 pub async fn run_tui(
     client: &AcpClient,
     config: &Config,
     app: &mut App,
     session_log: &mut SessionLog,
+    prompt_hub: &PromptHub,
 ) -> Result<(), TuiError> {
     let _guard = TerminalGuard::enter().map_err(|e| TuiError::Terminal(e.to_string()))?;
     let mut stdout = io::stdout();
@@ -171,7 +175,10 @@ pub async fn run_tui(
                                     }
                                     _ => None,
                                 };
-                                if rapid {
+                                // While an MCP prompt overlay owns the
+                                // keyboard, keys go straight to it: the paste
+                                // coalescer buffers for the chat input only.
+                                if rapid && app.prompt.is_none() {
                                     if let Some(c) = plain_char {
                                         // Buffer it; the burst flushes as one block.
                                         coalescer.push_char(c);
@@ -205,6 +212,7 @@ pub async fn run_tui(
                                             app,
                                             &mut stream,
                                             session_log,
+                                            prompt_hub,
                                         )
                                         .await?
                                         {
@@ -215,8 +223,15 @@ pub async fn run_tui(
                                     // First key of a new burst (or normal typing):
                                     // flush anything buffered, then handle.
                                     flush_paste(&mut coalescer, app);
-                                    if handle_key(key, client, app, &mut stream, session_log)
-                                        .await?
+                                    if handle_key(
+                                        key,
+                                        client,
+                                        app,
+                                        &mut stream,
+                                        session_log,
+                                        prompt_hub,
+                                    )
+                                    .await?
                                     {
                                         quit = true;
                                     }
@@ -227,8 +242,16 @@ pub async fn run_tui(
                         Event::Paste(text) => {
                             // Bracketed paste (Unix): one atomic event. Normalize
                             // CRLF/CR and insert without ever triggering a submit.
+                            // While an MCP prompt overlay is active it goes to the
+                            // overlay's freeform buffer (choices ignore it).
                             let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-                            app.input.insert_str(&normalized);
+                            match app.prompt.as_mut() {
+                                Some(overlay) if overlay.accepts_text() => {
+                                    overlay.input.insert_str(&normalized)
+                                }
+                                Some(_) => {}
+                                None => app.input.insert_str(&normalized),
+                            }
                         }
                         _ => {}
                     }
@@ -251,6 +274,9 @@ pub async fn run_tui(
 
         // Drain pending stream events (non-blocking).
         drain_stream(&mut stream, app).await;
+
+        // Mirror the MCP prompt hub into the overlay state.
+        sync_prompt_overlay(app, prompt_hub);
 
         // A turn just ended (stop, error or cancel): the agent likely touched
         // files, so refresh the git summary on the next frame rather than
@@ -341,6 +367,10 @@ fn handle_mouse(
     client: &AcpClient,
     terminal: &Terminal<CrosstermBackend<&mut io::Stdout>>,
 ) {
+    // The prompt overlay owns the screen while it is up.
+    if app.prompt.is_some() {
+        return;
+    }
     match mouse.kind {
         MouseEventKind::ScrollUp => {
             app.viewport.scroll_up(WHEEL_SCROLL_LINES);
@@ -388,6 +418,119 @@ fn should_handle_key(key: &KeyEvent) -> bool {
     matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
 }
 
+/// Mirrors the prompt hub into the overlay state: a newly pending prompt is
+/// presented, and the overlay is cleared once the hub holds no prompt (the
+/// TUI resolved it, or it was cancelled agent-side / by a dropped bridge).
+fn sync_prompt_overlay(app: &mut App, hub: &PromptHub) {
+    match hub.pending() {
+        Some(pending) => {
+            if app
+                .prompt
+                .as_ref()
+                .is_none_or(|overlay| overlay.id != pending.id)
+            {
+                app.present_prompt(pending.id, pending.request);
+            }
+        }
+        None => {
+            app.prompt = None;
+        }
+    }
+}
+
+/// Handles one key while an MCP prompt overlay is active: navigation,
+/// freeform text and submit/cancel. Resolving or cancelling updates the hub;
+/// the overlay itself is cleared by the next [`sync_prompt_overlay`].
+fn cancel_prompt(app: &mut App, hub: &PromptHub) {
+    let id = app.prompt.as_ref().expect("overlay checked by caller").id;
+    app.prompt = None;
+    hub.cancel(id);
+    app.push_line(Line::System {
+        text: "prompt cancelled".to_string(),
+        error: false,
+    });
+}
+
+fn handle_prompt_key(key: KeyEvent, app: &mut App, hub: &PromptHub) {
+    if app.prompt.is_none() {
+        return;
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let plain = key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT;
+    match key.code {
+        KeyCode::Esc => cancel_prompt(app, hub),
+        KeyCode::Char('c') if ctrl => cancel_prompt(app, hub),
+        KeyCode::Enter if !ctrl && !key.modifiers.contains(KeyModifiers::SHIFT) => {
+            let Some(answer) = app.prompt.as_mut().and_then(|o| o.submit()) else {
+                return;
+            };
+            let id = app.prompt.as_ref().expect("just submitted").id;
+            let echo = match &answer {
+                PromptAnswer::Text(text) => text.clone(),
+                PromptAnswer::Choice(index) => app
+                    .prompt
+                    .as_ref()
+                    .and_then(|o| o.request.options.get(*index))
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+            hub.answer(id, answer);
+            app.note_user_message(&echo);
+        }
+        KeyCode::Up => {
+            if let Some(overlay) = app.prompt.as_mut() {
+                overlay.move_up();
+            }
+        }
+        KeyCode::Down => {
+            if let Some(overlay) = app.prompt.as_mut() {
+                overlay.move_down();
+            }
+        }
+        KeyCode::Char(digit @ '1'..='9') if plain => {
+            if let Some(overlay) = app.prompt.as_mut() {
+                overlay.select_digit(digit as u8);
+            }
+        }
+        KeyCode::Backspace => {
+            if let Some(overlay) = app.prompt.as_mut().filter(|o| o.accepts_text()) {
+                overlay.input.backspace();
+            }
+        }
+        KeyCode::Delete => {
+            if let Some(overlay) = app.prompt.as_mut().filter(|o| o.accepts_text()) {
+                overlay.input.delete_forward();
+            }
+        }
+        KeyCode::Left => {
+            if let Some(overlay) = app.prompt.as_mut().filter(|o| o.accepts_text()) {
+                overlay.input.cursor_left();
+            }
+        }
+        KeyCode::Right => {
+            if let Some(overlay) = app.prompt.as_mut().filter(|o| o.accepts_text()) {
+                overlay.input.cursor_right();
+            }
+        }
+        KeyCode::Home => {
+            if let Some(overlay) = app.prompt.as_mut().filter(|o| o.accepts_text()) {
+                overlay.input.cursor_home();
+            }
+        }
+        KeyCode::End => {
+            if let Some(overlay) = app.prompt.as_mut().filter(|o| o.accepts_text()) {
+                overlay.input.cursor_end();
+            }
+        }
+        KeyCode::Char(c) if plain => {
+            if let Some(overlay) = app.prompt.as_mut().filter(|o| o.accepts_text()) {
+                overlay.input.insert_char(c);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Handles one key event. Returns `true` if the app should quit.
 async fn handle_key(
     key: KeyEvent,
@@ -395,12 +538,19 @@ async fn handle_key(
     app: &mut App,
     stream: &mut Option<PromptStream>,
     session_log: &mut SessionLog,
+    prompt_hub: &PromptHub,
 ) -> Result<bool, TuiError> {
     if !should_handle_key(&key) {
         return Ok(false);
     }
 
     if key.modifiers.contains(KeyModifiers::ALT) {
+        return Ok(false);
+    }
+
+    // While an MCP prompt is up, the overlay owns the keyboard.
+    if app.prompt.is_some() {
+        handle_prompt_key(key, app, prompt_hub);
         return Ok(false);
     }
 

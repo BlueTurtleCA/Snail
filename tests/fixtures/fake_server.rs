@@ -125,6 +125,9 @@ pub struct FakeAgent {
     pub recorded_replies: Arc<Mutex<Vec<RecordedReply>>>,
     /// Every method the client sent us (requests and notifications), in order.
     pub logged_methods: Arc<Mutex<Vec<String>>>,
+    /// The most recent `params` value per request method (for asserting what
+    /// the client sent, e.g. the `mcpServers` list on `session/new`).
+    pub last_params: Arc<Mutex<HashMap<String, Value>>>,
 }
 
 /// Spawns the fake agent. The returned `FakeAgent` holds the two client-side
@@ -136,6 +139,8 @@ pub async fn spawn_fake(behavior: Behavior) -> FakeAgent {
 
     let logged_methods: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let logged_in_task = logged_methods.clone();
+    let last_params: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let last_params_in_task = last_params.clone();
     let recorded_replies: Arc<Mutex<Vec<RecordedReply>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded_in_task = recorded_replies.clone();
     let waiters: Waiter = Arc::new(Mutex::new(HashMap::new()));
@@ -146,6 +151,7 @@ pub async fn spawn_fake(behavior: Behavior) -> FakeAgent {
             server_read,
             writer,
             logged_in_task,
+            last_params_in_task,
             recorded_in_task,
             waiters_in_task,
             behavior,
@@ -159,6 +165,7 @@ pub async fn spawn_fake(behavior: Behavior) -> FakeAgent {
         join,
         recorded_replies,
         logged_methods,
+        last_params,
     }
 }
 
@@ -261,6 +268,7 @@ async fn run(
     server_read: DuplexStream,
     writer: Arc<AsyncMutex<DuplexStream>>,
     logged_methods: Arc<Mutex<Vec<String>>>,
+    last_params: Arc<Mutex<HashMap<String, Value>>>,
     recorded_replies: Arc<Mutex<Vec<RecordedReply>>>,
     waiters: Waiter,
     behavior: Behavior,
@@ -290,6 +298,12 @@ async fn run(
                 match (method, id) {
                     (Some(method), Some(id)) => {
                         logged_methods.lock().unwrap().push(method.clone());
+                        if let Some(params) = msg.get("params") {
+                            last_params
+                                .lock()
+                                .unwrap()
+                                .insert(method.clone(), params.clone());
+                        }
                         match method.as_str() {
                             "initialize" => {
                                 let mut result = json!({

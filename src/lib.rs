@@ -9,12 +9,15 @@
 //! - [`acp`]: transport, client facade, fs/terminal handlers, agent launcher.
 //! - [`config`]: CLI/env/file config resolution (Plan 04).
 //! - [`headless`]: `--print` / `--json` one-shot modes (Plan 04).
+//! - [`mcp`]: the MCP server offered to agents via `session/new`'s
+//!   `mcpServers` (prompt tools, JSON-RPC server, stdio bridge).
 //! - [`ui`]: interactive ratatui TUI (Plan 04).
 
 pub mod acp;
 pub mod cli;
 pub mod config;
 pub mod headless;
+pub mod mcp;
 pub mod sessions;
 pub mod ui;
 

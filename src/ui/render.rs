@@ -9,6 +9,8 @@ use ratatui::{
     widgets::{Block, Borders, Padding, Paragraph},
 };
 
+use crate::mcp::tools::ToolName;
+
 use super::animation;
 use super::app::App;
 use super::input::{wrap_input_line, wrapped_cursor_position};
@@ -96,6 +98,7 @@ pub fn render(frame: &mut Frame, app: &App, terminal_view: Option<&TerminalView>
     // layout[4] is intentionally left blank: breathing room above the input.
     render_input(frame, layout[5], app);
     render_status(frame, layout[6], app);
+    render_prompt_overlay(frame, app);
 }
 
 fn input_rows(app: &App, terminal_width: u16) -> usize {
@@ -120,9 +123,9 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
 
 /// The visible viewport rows with their screen coordinates (shared by the
 /// renderer and the mouse hit-test). Returns the top padding (the number of
-/// blank rows above the content) and the visible (row, logical display row)
-/// pairs.
-fn viewport_geometry(app: &App, area: Rect) -> (usize, Vec<(u16, DisplayRow)>) {
+/// blank rows above the content), the visible (row, logical display row)
+/// pairs, and the index of the first visible row in the full row list.
+fn viewport_geometry(app: &App, area: Rect) -> (usize, Vec<(u16, DisplayRow)>, usize) {
     let width = area.width as usize;
     let height = area.height as usize;
     let rows = app.viewport.display_rows(
@@ -139,7 +142,40 @@ fn viewport_geometry(app: &App, area: Rect) -> (usize, Vec<(u16, DisplayRow)>) {
     for (k, row) in rows[start..end].iter().enumerate() {
         out.push((area.y + pad as u16 + k as u16, row.clone()));
     }
-    (pad, out)
+    (pad, out, start)
+}
+
+/// The collapsible header to pin at the top of the viewport (a "sticky"
+/// header), if any: when the topmost visible row is the body of an expanded
+/// thought or tool-call block whose header has scrolled above the window,
+/// that block's header row is returned so the user can always click it to
+/// collapse the block.
+fn sticky_header(app: &App, area: Rect) -> Option<DisplayRow> {
+    let (pad, geometry, start) = viewport_geometry(app, area);
+    if app.welcome || pad > 0 {
+        return None;
+    }
+    let first = &geometry.first()?.1;
+    let is_body = matches!(
+        first.kind,
+        RowKind::ThoughtBody
+            | RowKind::ToolCallBody
+            | RowKind::ToolCallDiffRemove
+            | RowKind::ToolCallDiffAdd
+    );
+    if !is_body {
+        return None;
+    }
+    let width = area.width as usize;
+    let rows = app.viewport.display_rows(
+        width.saturating_sub(2).max(1),
+        app.current_thought_elapsed_ms(),
+    );
+    let header = rows[..start].iter().rev().find(|row| {
+        row.line_idx == first.line_idx
+            && matches!(row.kind, RowKind::ThoughtHeader | RowKind::ToolCallHeader)
+    })?;
+    Some(header.clone())
 }
 
 /// The welcome screen (shown until the first prompt): the snail art plus the
@@ -177,7 +213,10 @@ fn welcome_lines() -> Vec<TuiLine<'static>> {
 /// viewport (two lines down, indented four columns) and the content keeps its
 /// bottom-anchored place below.
 fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
-    let (mut pad, geometry) = viewport_geometry(app, area);
+    let (mut pad, geometry, _start) = viewport_geometry(app, area);
+    // The sticky header replaces the topmost visible row when a block's
+    // header has scrolled off the top of the viewport.
+    let sticky = sticky_header(app, area);
 
     let mut lines: Vec<TuiLine> = Vec::new();
     if app.welcome {
@@ -191,7 +230,12 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
     for _ in 0..pad {
         lines.push(TuiLine::from(""));
     }
-    for (_y, row) in &geometry {
+    let mut rows = geometry.iter();
+    if let Some(header) = &sticky {
+        lines.push(render_row_sticky_header(header, area.width as usize));
+        rows.next();
+    }
+    for (_y, row) in rows {
         lines.push(render_row(row, area.width as usize));
     }
 
@@ -213,7 +257,13 @@ pub fn collapsible_header_at(
     if col < viewport_area.x || col >= viewport_area.x + viewport_area.width {
         return None;
     }
-    let (_pad, geometry) = viewport_geometry(app, viewport_area);
+    let (pad, geometry, _start) = viewport_geometry(app, viewport_area);
+    // A click on the sticky header row collapses the block it belongs to.
+    if let Some(sticky) = sticky_header(app, viewport_area)
+        && row == viewport_area.y.saturating_add(pad as u16)
+    {
+        return sticky.line_idx;
+    }
     for (y, row_) in &geometry {
         if *y == row
             && (row_.kind == RowKind::ThoughtHeader || row_.kind == RowKind::ToolCallHeader)
@@ -321,6 +371,29 @@ fn render_row(row: &DisplayRow, width: usize) -> TuiLine<'_> {
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         )),
     }
+}
+
+/// Renders a collapsible header row pinned to the top of the viewport
+/// (the sticky header). Same content as the normal header row, but with a
+/// background band so it reads as an overlay the user can click to collapse
+/// the block.
+fn render_row_sticky_header(row: &DisplayRow, width: usize) -> TuiLine<'_> {
+    let mut style = Style::default()
+        .fg(Color::Black)
+        .add_modifier(Modifier::BOLD)
+        .bg(Color::DarkGray);
+    if row.kind == RowKind::ThoughtHeader {
+        style = style.add_modifier(Modifier::ITALIC);
+    }
+    let text = row.text();
+    let mut line = TuiLine::from(Span::styled(text.clone(), style));
+    // Extend the band to the full row so it reads as one overlay strip.
+    let used: usize = text.chars().count();
+    if used < width {
+        line.spans
+            .push(Span::styled(" ".repeat(width - used), style));
+    }
+    line
 }
 
 /// Maps a Markdown [`InlineStyle`] onto a ratatui [`Style`]. Flags are
@@ -439,6 +512,132 @@ fn render_terminal_pane(frame: &mut Frame, area: Rect, view: &TerminalView) {
         .block(block)
         .style(Style::default().fg(Color::Yellow));
     frame.render_widget(paragraph, area);
+}
+
+/// Renders the MCP prompt modal (when one is active) centered over the rest
+/// of the UI: the question, the choices (or the freeform line), and a hint.
+fn render_prompt_overlay(frame: &mut Frame, app: &App) {
+    let Some(overlay) = app.prompt.as_ref() else {
+        return;
+    };
+    let area = framed_area(frame.area());
+    let width = area.width.saturating_sub(6).clamp(12, 72);
+    // Content width inside the border and one column of padding per side.
+    let content_width = width.saturating_sub(4).max(4) as usize;
+
+    let selected_style = Style::default()
+        .fg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let answer_style = Style::default().fg(Color::Green);
+
+    let mut lines: Vec<TuiLine> = Vec::new();
+    for segment in wrap_input_line(&overlay.request.prompt, content_width) {
+        lines.push(TuiLine::from(Span::styled(
+            segment.text,
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+    }
+    lines.push(TuiLine::from(""));
+
+    match overlay.request.tool {
+        ToolName::UserPrompt => {
+            let answer_text = overlay.input.text();
+            lines.push(answer_line(
+                &answer_text,
+                overlay.input_cursor_col(),
+                answer_style,
+            ));
+        }
+        ToolName::MultipleChoice => {
+            for (index, option) in overlay.request.options.iter().enumerate() {
+                let selected = index == overlay.cursor && !overlay.freeform_active;
+                let marker = if selected { "❯ " } else { "  " };
+                let style = if selected {
+                    selected_style
+                } else {
+                    Style::default()
+                };
+                lines.push(TuiLine::from(Span::styled(
+                    format!("{marker}{}. {option}", index + 1),
+                    style,
+                )));
+            }
+            if overlay.request.allow_freeform {
+                let on_other =
+                    overlay.cursor == overlay.request.options.len() && !overlay.freeform_active;
+                let marker = if on_other { "❯ " } else { "  " };
+                let style = if overlay.freeform_active || on_other {
+                    selected_style
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                lines.push(TuiLine::from(Span::styled(
+                    format!("{marker}✏️ Other…"),
+                    style,
+                )));
+            }
+            if overlay.freeform_active {
+                let answer_text = overlay.input.text();
+                lines.push(TuiLine::from(""));
+                lines.push(answer_line(
+                    &answer_text,
+                    overlay.input_cursor_col(),
+                    answer_style,
+                ));
+            }
+        }
+    }
+
+    lines.push(TuiLine::from(""));
+    let hint = if overlay.request.tool == ToolName::UserPrompt || overlay.freeform_active {
+        "Enter submit · Esc cancel"
+    } else {
+        "↑/↓ or 1-9 select · Enter confirm · Esc cancel"
+    };
+    lines.push(TuiLine::from(Span::styled(
+        hint,
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let height = (lines.len() as u16).saturating_add(2).min(area.height);
+    let x = area.x + area.width.saturating_sub(width) / 2;
+    let y = area.y + area.height.saturating_sub(height) / 2;
+    let modal = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(format!(" {} ", overlay.request.tool.as_str()))
+        .style(Style::default().bg(Color::Rgb(24, 24, 24)));
+    let paragraph = Paragraph::new(lines).block(block);
+    frame.render_widget(paragraph, modal);
+}
+
+/// One answer line: the prompt glyph, the buffer text, and (when `cursor_col`
+/// is `Some`) a block cursor at that column of the first line.
+fn answer_line(text: &str, cursor_col: Option<usize>, style: Style) -> TuiLine<'static> {
+    let mut spans = vec![Span::styled("> ", style)];
+    match cursor_col {
+        Some(col) => {
+            let chars: Vec<char> = text.chars().collect();
+            let before: String = chars.iter().take(col).collect();
+            let at = chars.get(col).copied().unwrap_or(' ');
+            let after: String = chars.iter().skip(col + 1).collect();
+            spans.push(Span::styled(before, style));
+            spans.push(Span::styled(
+                at.to_string(),
+                Style::default().bg(Color::Gray).fg(Color::Black),
+            ));
+            spans.push(Span::styled(after, style));
+        }
+        None => spans.push(Span::styled(text.to_string(), style)),
+    }
+    TuiLine::from(spans)
 }
 
 /// Renders the input area. Long logical lines are word-wrapped into display
@@ -606,6 +805,49 @@ mod tests {
     }
 
     #[test]
+    fn prompt_overlay_shows_question_and_choices() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.present_prompt(
+            1,
+            crate::mcp::tools::PromptRequest {
+                tool: ToolName::MultipleChoice,
+                prompt: "Deploy to?".to_string(),
+                options: vec!["staging".to_string(), "prod".to_string()],
+                allow_freeform: true,
+            },
+        );
+        let rows = render_rows(&app, 60, 20);
+        let joined = rows.join("\n");
+        assert!(joined.contains("Deploy to?"), "question missing: {rows:?}");
+        assert!(joined.contains("1. staging"), "option missing: {rows:?}");
+        assert!(joined.contains("2. prod"), "option missing: {rows:?}");
+        assert!(joined.contains("Other"), "freeform entry missing: {rows:?}");
+        assert!(
+            joined.contains("multiple_choice"),
+            "tool title missing: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn prompt_overlay_shows_the_answer_line_for_user_prompt() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.present_prompt(
+            2,
+            crate::mcp::tools::PromptRequest {
+                tool: ToolName::UserPrompt,
+                prompt: "Continue?".to_string(),
+                options: Vec::new(),
+                allow_freeform: false,
+            },
+        );
+        app.prompt.as_mut().unwrap().input.insert_str("yes");
+        let rows = render_rows(&app, 60, 20);
+        let joined = rows.join("\n");
+        assert!(joined.contains("Continue?"), "question missing: {rows:?}");
+        assert!(joined.contains("> yes"), "answer missing: {rows:?}");
+    }
+
+    #[test]
     fn ui_keeps_a_one_cell_frame() {
         let app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
         let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
@@ -747,5 +989,100 @@ mod tests {
         }
         assert!(heading, "no cyan underlined heading cell found");
         assert!(band, "no code-block background cell found");
+    }
+
+    /// An app with one expanded tool call whose output is long enough to
+    /// overflow the viewport, plus the viewport's screen rect for a
+    /// 60x20 terminal.
+    fn sticky_test_app(area: Rect) -> (App, Rect) {
+        use crate::acp::events::ToolContent;
+        use crate::ui::viewport::Line;
+
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.welcome = false;
+        let long_output = (0..200)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.viewport.push(
+            Line::ToolCall {
+                id: "c1".to_string(),
+                kind: "execute".to_string(),
+                name: "run_command".to_string(),
+                title: "ls -la".to_string(),
+                status: "completed".to_string(),
+                params: None,
+                content: vec![ToolContent::Text { text: long_output }],
+                collapsed: false,
+            },
+            60,
+        );
+        let layout = screen_layout(&app, None, framed_area(area));
+        (app, layout[2])
+    }
+
+    #[test]
+    fn sticky_header_appears_when_the_block_header_scrolls_off_top() {
+        let area = Rect::new(0, 0, 60, 20);
+        let (app, viewport_area) = sticky_test_app(area);
+        // The output is taller than the viewport, so even pinned to the
+        // bottom the header sits above the visible window: the sticky header
+        // shows right away.
+        let sticky = sticky_header(&app, viewport_area).expect("sticky header");
+        assert_eq!(sticky.line_idx, Some(0));
+        assert!(sticky.text().contains("ls -la"));
+
+        // The sticky row renders at the top of the viewport ...
+        let rows = render_rows(&app, 60, 20);
+        let top = &rows[viewport_area.y as usize];
+        assert!(
+            top.contains('▾') && top.contains("ls -la"),
+            "sticky header missing from the viewport top: {rows:?}"
+        );
+        // ... and the header is not duplicated further down the viewport:
+        // exactly one sticky strip is visible.
+        let count = rows
+            .iter()
+            .filter(|r| r.contains('▾') && r.contains("ls -la"))
+            .count();
+        assert_eq!(count, 1, "sticky header rendered more than once");
+
+        // The sticky band is styled distinctly (DarkGray background).
+        let buffer = render_buffer(&app, 60, 20);
+        let cell = buffer
+            .cell((viewport_area.x + 1, viewport_area.y))
+            .expect("cell");
+        assert_eq!(cell.style().bg, Some(Color::DarkGray));
+    }
+
+    #[test]
+    fn sticky_header_click_collapses_the_block() {
+        let area = Rect::new(0, 0, 60, 20);
+        let (mut app, viewport_area) = sticky_test_app(area);
+        app.viewport.scroll_up(50);
+
+        let index = collapsible_header_at(&app, None, area, viewport_area.y, viewport_area.x + 2);
+        assert_eq!(index, Some(0));
+        app.toggle_collapsible(0);
+        assert!(matches!(
+            &app.viewport.lines()[0],
+            crate::ui::viewport::Line::ToolCall {
+                collapsed: true,
+                ..
+            }
+        ));
+        // Collapsing removes the body, so the sticky header goes away.
+        assert!(sticky_header(&app, viewport_area).is_none());
+    }
+
+    #[test]
+    fn sticky_header_disappears_when_scrolled_back_to_the_header() {
+        let area = Rect::new(0, 0, 60, 20);
+        let (mut app, viewport_area) = sticky_test_app(area);
+        assert!(sticky_header(&app, viewport_area).is_some());
+        // Scrolling all the way up brings the header itself into view, so
+        // the sticky strip is no longer needed.
+        app.viewport.scroll_up(500);
+        assert!(sticky_header(&app, viewport_area).is_none());
     }
 }

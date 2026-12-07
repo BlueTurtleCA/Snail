@@ -17,6 +17,7 @@ fn make_client(fake: FakeAgent) -> AcpClient {
         client_stdout,
         join: _,
         recorded_replies: _,
+        last_params: _,
         logged_methods: _,
     } = fake;
     let transport = Transport::new(client_stdin, client_stdout);

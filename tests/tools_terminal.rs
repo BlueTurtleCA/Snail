@@ -1,6 +1,6 @@
 //! Direct terminal-handler tests: output buffering + truncation, exit-code
 //! propagation, release idempotence, kill on timeout, stderr capture, env
-//! merging and cwd confinement.
+//! merging, cwd confinement and (Windows-only) console detachment.
 //! No fake agent involved — handlers are invoked directly with temp workspaces.
 
 use std::time::{Duration, Instant};
@@ -534,4 +534,74 @@ async fn plan_mode_off_restores_terminal_calls() {
     // setup() uses an unrestricted policy; a plain create must work.
     let terminal_id = create_terminal(&handlers, "off").await;
     assert!(!terminal_id.is_empty());
+}
+
+/// Windows regression test for the TUI-overwrite bug: terminal children must
+/// not share the test process's console. The console host renders interactive
+/// prompts (PowerShell `Read-Host`, `-Confirm` confirmations) straight to the
+/// console device, bypassing the redirected stdio pipes — a child that shares
+/// Snail's console paints over the TUI. `GetConsoleProcessList` returns the
+/// pids sharing the caller's console; the test process's pid must not appear
+/// in the child's list.
+#[cfg(windows)]
+#[tokio::test]
+async fn child_does_not_share_the_parents_console() {
+    let workspace = temp_dir("term-console-detach");
+    let (_table, registry, handlers) =
+        setup(&workspace, Duration::from_secs(120), Duration::from_secs(5));
+    let create = find_handler(&handlers, "terminal/create");
+    let wait = find_handler(&handlers, "terminal/wait_for_exit");
+    let output = find_handler(&handlers, "terminal/output");
+
+    let script = "Add-Type -Namespace N -Name K -MemberDefinition '[System.Runtime.InteropServices.DllImport(\"kernel32.dll\")] public static extern int GetConsoleProcessList(uint[] p, uint c);'; $a = [uint[]]::new(16); $null = [N.K]::GetConsoleProcessList($a, 16); ($a | Where-Object { $_ -ne 0 }) -join ' '";
+    let result = call(
+        &create,
+        json!({
+            "sessionId": "sess",
+            "command": "powershell.exe",
+            "args": ["-NoProfile", "-NonInteractive", "-Command", script],
+        }),
+    )
+    .await
+    .unwrap();
+    let terminal_id = result["terminalId"].as_str().unwrap().to_string();
+    let child_pid = registry.get(&terminal_id).and_then(|entry| entry.pid());
+
+    let _ = call(
+        &wait,
+        json!({"sessionId": "sess", "terminalId": terminal_id}),
+    )
+    .await
+    .unwrap();
+
+    let result = call(
+        &output,
+        json!({"sessionId": "sess", "terminalId": terminal_id}),
+    )
+    .await
+    .unwrap();
+    let out = result["output"].as_str().unwrap();
+    let pids: Vec<u32> = out
+        .split_whitespace()
+        .filter_map(|token| token.parse().ok())
+        .collect();
+
+    // No console anywhere (e.g. a CI runner without one): nothing to share,
+    // the check is vacuous.
+    if pids.is_empty() {
+        return;
+    }
+
+    // Sanity: the child's own pid must be listed (the API worked).
+    if let Some(child_pid) = child_pid {
+        assert!(
+            pids.contains(&child_pid),
+            "GetConsoleProcessList did not list the child pid {child_pid}: {out:?}"
+        );
+    }
+    assert!(
+        !pids.contains(&std::process::id()),
+        "the child shares the parent's console (pids: {pids:?}) — its interactive \
+         prompts would paint over the TUI; output was {out:?}"
+    );
 }

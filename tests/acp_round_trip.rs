@@ -37,6 +37,7 @@ async fn round_trip_initialize_new_prompt_delete() {
         client_stdout,
         join,
         recorded_replies: _,
+        last_params: _,
         logged_methods,
     } = fake;
     let transport = Transport::new(client_stdin, client_stdout);
@@ -111,6 +112,7 @@ async fn usage_update_is_parsed_with_cost() {
         client_stdout,
         join,
         recorded_replies: _,
+        last_params: _,
         logged_methods: _,
     } = fake;
     let transport = Transport::new(client_stdin, client_stdout);
@@ -155,6 +157,7 @@ async fn prompt_cancelled_on_cancel_notification() {
         client_stdout,
         join,
         recorded_replies: _,
+        last_params: _,
         logged_methods,
     } = fake;
     let transport = Transport::new(client_stdin, client_stdout);
@@ -214,6 +217,7 @@ async fn load_session_returns_the_echoed_id() {
         client_stdout,
         join,
         recorded_replies: _,
+        last_params: _,
         logged_methods: _,
     } = fake;
     let transport = Transport::new(client_stdin, client_stdout);
@@ -226,6 +230,66 @@ async fn load_session_returns_the_echoed_id() {
     assert_eq!(sid, "sess-loaded");
     // The default fake does not replay anything.
     assert!(replay.is_empty());
+
+    join.abort();
+}
+
+#[tokio::test]
+async fn mcp_servers_are_advertised_on_session_new_and_load() {
+    let fake = spawn_fake(Behavior::default()).await;
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies: _,
+        logged_methods: _,
+        last_params,
+    } = fake;
+    let transport = Transport::new(client_stdin, client_stdout);
+    let client = AcpClient::new(transport);
+    install_handlers(&client).await;
+
+    // With nothing registered, `session/new` omits the parameter entirely.
+    client.new_session(".").await.expect("session/new failed");
+    let params = last_params
+        .lock()
+        .unwrap()
+        .get("session/new")
+        .cloned()
+        .unwrap();
+    assert!(
+        params.get("mcpServers").is_none(),
+        "unexpected mcpServers: {params}"
+    );
+
+    // Once registered, both `session/new` and `session/load` carry the list
+    // (the agent reconnects to client-hosted servers on load/resume).
+    let servers = vec![json!({
+        "name": "snail",
+        "command": "snail",
+        "args": ["mcp-bridge", "--port", "1234", "--token", "tok"],
+    })];
+    client.set_mcp_servers(servers.clone());
+    client.new_session(".").await.expect("session/new failed");
+    let params = last_params
+        .lock()
+        .unwrap()
+        .get("session/new")
+        .cloned()
+        .unwrap();
+    assert_eq!(params["mcpServers"], json!(servers));
+
+    client
+        .load_session("sess-loaded", Some("."))
+        .await
+        .expect("session/load failed");
+    let params = last_params
+        .lock()
+        .unwrap()
+        .get("session/load")
+        .cloned()
+        .unwrap();
+    assert_eq!(params["mcpServers"], json!(servers));
 
     join.abort();
 }
@@ -283,6 +347,7 @@ async fn load_session_replays_the_stored_history() {
         client_stdout,
         join,
         recorded_replies: _,
+        last_params: _,
         logged_methods: _,
     } = fake;
     let transport = Transport::new(client_stdin, client_stdout);
@@ -317,6 +382,7 @@ async fn unknown_method_error_response_is_propagated() {
         client_stdout,
         join,
         recorded_replies: _,
+        last_params: _,
         logged_methods: _,
     } = fake;
     let transport = Transport::new(client_stdin, client_stdout);
@@ -351,6 +417,7 @@ async fn steering_capability_is_parsed_from_initialize() {
         client_stdout,
         join,
         recorded_replies: _,
+        last_params: _,
         logged_methods: _,
     } = fake;
     let client = AcpClient::new(Transport::new(client_stdin, client_stdout));
@@ -372,6 +439,7 @@ async fn steering_capability_is_parsed_from_initialize() {
         client_stdout,
         join,
         recorded_replies: _,
+        last_params: _,
         logged_methods: _,
     } = fake;
     let client = AcpClient::new(Transport::new(client_stdin, client_stdout));
@@ -395,6 +463,7 @@ async fn steer_session_injected_round_trip() {
         client_stdout,
         join,
         recorded_replies: _,
+        last_params: _,
         logged_methods,
     } = fake;
     let client = AcpClient::new(Transport::new(client_stdin, client_stdout));
@@ -423,6 +492,7 @@ async fn steer_session_idle_answers_prompt_required() {
         client_stdout,
         join,
         recorded_replies: _,
+        last_params: _,
         logged_methods: _,
     } = fake;
     let client = AcpClient::new(Transport::new(client_stdin, client_stdout));
@@ -460,6 +530,7 @@ async fn steer_session_maps_outcomes() {
             client_stdout,
             join,
             recorded_replies: _,
+            last_params: _,
             logged_methods: _,
         } = fake;
         let client = AcpClient::new(Transport::new(client_stdin, client_stdout));
@@ -491,6 +562,7 @@ async fn fs_read_text_file_round_trip_through_handlers() {
         join,
         recorded_replies,
         logged_methods: _,
+        last_params: _,
     } = fake;
     let transport = Transport::new(client_stdin, client_stdout);
     let client = AcpClient::new(transport);
@@ -536,6 +608,7 @@ async fn fs_write_text_file_round_trip_through_handlers() {
         join,
         recorded_replies,
         logged_methods: _,
+        last_params: _,
     } = fake;
     let transport = Transport::new(client_stdin, client_stdout);
     let client = AcpClient::new(transport);
@@ -601,6 +674,7 @@ async fn terminal_create_wait_release_round_trip_through_client() {
         join,
         recorded_replies,
         logged_methods: _,
+        last_params: _,
     } = fake;
     let transport = Transport::new(client_stdin, client_stdout);
     let client = AcpClient::new(transport);

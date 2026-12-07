@@ -11,6 +11,7 @@ use std::time::Instant;
 use serde_json::Value;
 
 use crate::acp::{PromptEvent, UsageCost};
+use crate::mcp::tools::{PromptAnswer, PromptRequest, ToolName};
 
 use super::header::HeaderInfo;
 use super::input::InputArea;
@@ -89,6 +90,113 @@ pub fn parse_slash(text: &str) -> Option<SlashCommand> {
     Some(command)
 }
 
+/// An MCP prompt being presented to the user (`user_prompt` /
+/// `multiple_choice`): a modal overlay with its own input buffer and choice
+/// cursor. The TUI resolves the prompt through the [`PromptHub`] once the
+/// user answers or cancels.
+#[derive(Debug, Clone)]
+pub struct PromptOverlay {
+    /// The prompt id (the hub key used to answer / cancel).
+    pub id: u64,
+    /// What the agent is asking.
+    pub request: PromptRequest,
+    /// The freeform answer buffer.
+    pub input: InputArea,
+    /// The highlighted option. For [`ToolName::MultipleChoice`] with
+    /// `allow_freeform`, index `options.len()` is the "✏️ Other…" entry.
+    pub cursor: usize,
+    /// Whether the user flipped to freeform text input.
+    pub freeform_active: bool,
+}
+
+impl PromptOverlay {
+    /// The number of selectable rows: the options plus the "Other…" entry
+    /// when freeform is allowed.
+    pub fn choice_count(&self) -> usize {
+        self.request.options.len() + usize::from(self.request.allow_freeform)
+    }
+
+    /// Whether the freeform buffer accepts typing right now (always for
+    /// `user_prompt`; for choices, only while freeform is active).
+    pub fn accepts_text(&self) -> bool {
+        matches!(self.request.tool, ToolName::UserPrompt) || self.freeform_active
+    }
+
+    /// The answer buffer's cursor column for rendering, or `None` when the
+    /// cursor is not on the first line (the modal renders single-line
+    /// editing).
+    pub fn input_cursor_col(&self) -> Option<usize> {
+        if self.input.cursor_row() == 0 {
+            Some(self.input.cursor_col())
+        } else {
+            None
+        }
+    }
+
+    /// Moves the choice cursor up (wrapping). No-op while typing text.
+    pub fn move_up(&mut self) {
+        if self.freeform_active || self.request.options.is_empty() {
+            return;
+        }
+        let count = self.choice_count();
+        self.cursor = (self.cursor + count - 1) % count;
+    }
+
+    /// Moves the choice cursor down (wrapping). No-op while typing text.
+    pub fn move_down(&mut self) {
+        if self.freeform_active || self.request.options.is_empty() {
+            return;
+        }
+        self.cursor = (self.cursor + 1) % self.choice_count();
+    }
+
+    /// Highlights the 1-based digit's option. No-op while typing text or for
+    /// digits past the option list.
+    pub fn select_digit(&mut self, digit: u8) {
+        if self.freeform_active {
+            return;
+        }
+        let index = usize::from(digit) - 1;
+        if index < self.request.options.len() {
+            self.cursor = index;
+        }
+    }
+
+    /// Enter: submits the answer, or (on the "Other…" entry) flips to
+    /// freeform input and returns `None`. Empty freeform input submits
+    /// nothing.
+    pub fn submit(&mut self) -> Option<PromptAnswer> {
+        match self.request.tool {
+            ToolName::UserPrompt => {
+                let owned = self.input.text();
+                let text = owned.trim();
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(PromptAnswer::Text(text.to_string()))
+                }
+            }
+            ToolName::MultipleChoice => {
+                if self.freeform_active {
+                    let owned = self.input.text();
+                    let text = owned.trim();
+                    if text.is_empty() {
+                        None
+                    } else {
+                        Some(PromptAnswer::Text(text.to_string()))
+                    }
+                } else if self.request.allow_freeform && self.cursor == self.request.options.len() {
+                    self.freeform_active = true;
+                    self.input.clear();
+                    None
+                } else {
+                    Some(PromptAnswer::Choice(self.cursor))
+                }
+            }
+        }
+    }
+}
+
 /// The TUI's UI state.
 #[derive(Debug, Clone)]
 pub struct App {
@@ -159,6 +267,10 @@ pub struct App {
     /// blocks carry no duration: the replay has no timing information, so the
     /// live counter and the stamped duration are both suppressed.
     replaying: bool,
+    /// The MCP prompt currently being presented (the agent called
+    /// `user_prompt` / `multiple_choice`). Set by the TUI from the prompt
+    /// hub; the overlay owns the keyboard while it is `Some`.
+    pub prompt: Option<PromptOverlay>,
 }
 
 impl App {
@@ -195,6 +307,7 @@ impl App {
             stream_open: None,
             thought_started_at: None,
             replaying: false,
+            prompt: None,
         }
     }
 
@@ -219,6 +332,18 @@ impl App {
     /// `_meta.steering.supported`).
     pub fn set_steering_supported(&mut self, supported: bool) {
         self.steering_supported = supported;
+    }
+
+    /// Presents an MCP prompt as a modal overlay (called by the TUI when the
+    /// prompt hub gains a pending prompt).
+    pub fn present_prompt(&mut self, id: u64, request: PromptRequest) {
+        self.prompt = Some(PromptOverlay {
+            id,
+            request,
+            input: InputArea::new(),
+            cursor: 0,
+            freeform_active: false,
+        });
     }
 
     /// Set the session id (after `session/new`).
@@ -693,6 +818,123 @@ mod tests {
 
     fn app() -> App {
         App::new(PathBuf::from("/ws"), true, true, 20)
+    }
+
+    fn choice_prompt() -> PromptRequest {
+        PromptRequest {
+            tool: ToolName::MultipleChoice,
+            prompt: "Pick one".to_string(),
+            options: vec!["red".to_string(), "green".to_string(), "blue".to_string()],
+            allow_freeform: true,
+        }
+    }
+
+    fn user_prompt() -> PromptRequest {
+        PromptRequest {
+            tool: ToolName::UserPrompt,
+            prompt: "Continue?".to_string(),
+            options: Vec::new(),
+            allow_freeform: false,
+        }
+    }
+
+    #[test]
+    fn present_prompt_installs_the_overlay() {
+        let mut app = app();
+        app.present_prompt(7, choice_prompt());
+        let overlay = app.prompt.as_ref().unwrap();
+        assert_eq!(overlay.id, 7);
+        assert_eq!(overlay.cursor, 0);
+        assert!(!overlay.freeform_active);
+        assert!(overlay.input.is_empty());
+    }
+
+    #[test]
+    fn choice_cursor_wraps_over_options_and_other() {
+        let mut app = app();
+        app.present_prompt(1, choice_prompt());
+        // 3 options + "Other…" = 4 rows; up from 0 wraps to the last.
+        let overlay = app.prompt.as_mut().unwrap();
+        assert_eq!(overlay.choice_count(), 4);
+        overlay.move_up();
+        assert_eq!(overlay.cursor, 3);
+        overlay.move_down();
+        assert_eq!(overlay.cursor, 0);
+        overlay.move_down();
+        assert_eq!(overlay.cursor, 1);
+    }
+
+    #[test]
+    fn choice_cursor_without_freeform_stops_at_the_options() {
+        let mut request = choice_prompt();
+        request.allow_freeform = false;
+        let mut app = app();
+        app.present_prompt(1, request);
+        app.prompt.as_mut().unwrap().move_up();
+        assert_eq!(app.prompt.as_ref().unwrap().cursor, 2);
+    }
+
+    #[test]
+    fn select_digit_highlights_the_option() {
+        let mut app = app();
+        app.present_prompt(1, choice_prompt());
+        app.prompt.as_mut().unwrap().select_digit(2);
+        assert_eq!(app.prompt.as_ref().unwrap().cursor, 1);
+        // Digits past the option list are ignored.
+        app.prompt.as_mut().unwrap().select_digit(9);
+        assert_eq!(app.prompt.as_ref().unwrap().cursor, 1);
+    }
+
+    #[test]
+    fn choice_submit_selects_or_flips_to_freeform() {
+        let mut first = app();
+        first.present_prompt(1, choice_prompt());
+        // Enter on an option submits it.
+        first.prompt.as_mut().unwrap().select_digit(2);
+        assert_eq!(
+            first.prompt.as_mut().unwrap().submit(),
+            Some(PromptAnswer::Choice(1))
+        );
+
+        // Enter on "Other…" flips to freeform input without submitting.
+        let mut app = app();
+        app.present_prompt(1, choice_prompt());
+        app.prompt.as_mut().unwrap().move_up(); // wrap to the "Other…" row
+        assert_eq!(app.prompt.as_mut().unwrap().submit(), None);
+        assert!(app.prompt.as_ref().unwrap().freeform_active);
+        assert!(app.prompt.as_ref().unwrap().accepts_text());
+
+        // Empty freeform input submits nothing; text submits as freeform.
+        assert_eq!(app.prompt.as_mut().unwrap().submit(), None);
+        app.prompt.as_mut().unwrap().input.insert_str("purple");
+        assert_eq!(
+            app.prompt.as_mut().unwrap().submit(),
+            Some(PromptAnswer::Text("purple".to_string()))
+        );
+    }
+
+    #[test]
+    fn freeform_mode_disables_choice_navigation() {
+        let mut app = app();
+        app.present_prompt(1, choice_prompt());
+        app.prompt.as_mut().unwrap().move_up();
+        app.prompt.as_mut().unwrap().freeform_active = true;
+        app.prompt.as_mut().unwrap().move_down();
+        assert_eq!(app.prompt.as_ref().unwrap().cursor, 3);
+        assert!(app.prompt.as_ref().unwrap().accepts_text());
+    }
+
+    #[test]
+    fn user_prompt_accepts_text_and_submits_it() {
+        let mut app = app();
+        app.present_prompt(2, user_prompt());
+        assert!(app.prompt.as_ref().unwrap().accepts_text());
+        assert_eq!(app.prompt.as_mut().unwrap().submit(), None);
+        app.prompt.as_mut().unwrap().input.insert_str("  yes  ");
+        assert_eq!(
+            app.prompt.as_mut().unwrap().submit(),
+            Some(PromptAnswer::Text("yes".to_string()))
+        );
     }
 
     #[test]
