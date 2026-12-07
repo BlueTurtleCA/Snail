@@ -271,18 +271,28 @@ async fn write_creates_file_and_overwrites_existing() {
 }
 
 #[tokio::test]
-async fn write_rejects_escape() {
-    let workspace = temp_dir("write-escape");
+async fn write_accepts_path_outside_workspace() {
+    let workspace = temp_dir("write-outside");
     let handlers = fs::handlers(table_in(&workspace));
     let write = find_handler(&handlers, "fs/write_text_file");
 
-    let err = call(
+    let outside = workspace
+        .parent()
+        .unwrap()
+        .join("snail-outside-write-test-file.txt");
+    let abs = outside.display().to_string();
+
+    let result = call(
         &write,
-        json!({"sessionId": "sess", "path": "../escape.txt", "content": "x"}),
+        json!({"sessionId": "sess", "path": abs, "content": "x"}),
     )
     .await
-    .expect_err("escape must be rejected");
-    assert_eq!(err, "path outside workspace");
+    .expect("write outside the workspace must be allowed");
+    assert_eq!(result, json!({}));
+
+    let content = std::fs::read_to_string(&outside).unwrap();
+    assert_eq!(content, "x");
+    let _ = std::fs::remove_file(&outside);
 }
 
 #[tokio::test]

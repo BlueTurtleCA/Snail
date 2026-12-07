@@ -1,6 +1,7 @@
 //! Snapshot of the fs/terminal agent→client tools.
 //!
-//! - [`fs`]: `fs/read_text_file` and `fs/write_text_file`, workspace-confined.
+//! - [`fs`]: `fs/read_text_file` and `fs/write_text_file`; reads are
+//!   workspace-confined, writes are not.
 //! - [`terminal`]: `terminal/create`, `terminal/output`, `terminal/wait_for_exit`,
 //!   `terminal/kill`, `terminal/release`.
 //! - [`ToolPolicy`]: the shared sandbox flag (plan mode) the handlers consult.

@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use serde_json::json;
-use snail::acp::{AcpClient, PromptEvent, Transport};
+use snail::acp::{AcpClient, PromptEvent, SteeringOutcome, Transport};
 
 mod fixtures;
 use fixtures::{
@@ -99,8 +99,7 @@ async fn prompt_cancelled_on_cancel_notification() {
     let fake = spawn_fake(Behavior {
         wait_for_cancel: true,
         cancel_window: Some(Duration::from_secs(2)),
-        script: Vec::new(),
-        replay: None,
+        ..Default::default()
     })
     .await;
     let FakeAgent {
@@ -293,6 +292,137 @@ async fn unknown_method_error_response_is_propagated() {
     );
 
     join.abort();
+}
+
+#[tokio::test]
+async fn steering_capability_is_parsed_from_initialize() {
+    // The default fake does not advertise steering.
+    let fake = spawn_fake(Behavior::default()).await;
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies: _,
+        logged_methods: _,
+    } = fake;
+    let client = AcpClient::new(Transport::new(client_stdin, client_stdout));
+    let info = client.initialize().await.expect("initialize failed");
+    assert!(
+        !info.steering_supported,
+        "default fake must not advertise steering"
+    );
+    join.abort();
+
+    // The steering-enabled fake advertises it at the top-level `_meta`.
+    let fake = spawn_fake(Behavior {
+        steering_supported: true,
+        ..Default::default()
+    })
+    .await;
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies: _,
+        logged_methods: _,
+    } = fake;
+    let client = AcpClient::new(Transport::new(client_stdin, client_stdout));
+    let info = client.initialize().await.expect("initialize failed");
+    assert!(
+        info.steering_supported,
+        "_meta.steering.supported must be parsed"
+    );
+    join.abort();
+}
+
+#[tokio::test]
+async fn steer_session_injected_round_trip() {
+    let fake = spawn_fake(Behavior {
+        steering_result: Some(json!({ "outcome": "injected" })),
+        ..Default::default()
+    })
+    .await;
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies: _,
+        logged_methods,
+    } = fake;
+    let client = AcpClient::new(Transport::new(client_stdin, client_stdout));
+
+    let outcome = client
+        .steer_session("sess-1", "change course")
+        .await
+        .expect("steer failed");
+    assert_eq!(outcome, SteeringOutcome::Injected);
+
+    let logged = logged_methods.lock().unwrap().clone();
+    assert!(
+        logged.contains(&"_session/steering".to_string()),
+        "fake never saw the steering request: {logged:?}"
+    );
+    join.abort();
+}
+
+#[tokio::test]
+async fn steer_session_idle_answers_prompt_required() {
+    // The default fake has no running turn: promptRequired (the message was
+    // not consumed).
+    let fake = spawn_fake(Behavior::default()).await;
+    let FakeAgent {
+        client_stdin,
+        client_stdout,
+        join,
+        recorded_replies: _,
+        logged_methods: _,
+    } = fake;
+    let client = AcpClient::new(Transport::new(client_stdin, client_stdout));
+
+    let outcome = client
+        .steer_session("sess-1", "later")
+        .await
+        .expect("steer failed");
+    assert_eq!(outcome, SteeringOutcome::PromptRequired);
+    join.abort();
+}
+
+#[tokio::test]
+async fn steer_session_maps_outcomes() {
+    // startedNewTurn maps to its own variant; any unknown outcome is read as
+    // PromptRequired (the safe fallback: the client owns delivery).
+    for (outcome_json, expected) in [
+        (
+            json!({ "outcome": "startedNewTurn" }),
+            SteeringOutcome::StartedNewTurn,
+        ),
+        (
+            json!({ "outcome": "something-new" }),
+            SteeringOutcome::PromptRequired,
+        ),
+        (json!({}), SteeringOutcome::PromptRequired),
+    ] {
+        let fake = spawn_fake(Behavior {
+            steering_result: Some(outcome_json.clone()),
+            ..Default::default()
+        })
+        .await;
+        let FakeAgent {
+            client_stdin,
+            client_stdout,
+            join,
+            recorded_replies: _,
+            logged_methods: _,
+        } = fake;
+        let client = AcpClient::new(Transport::new(client_stdin, client_stdout));
+
+        let outcome = client
+            .steer_session("sess-1", "steer")
+            .await
+            .expect("steer failed");
+        assert_eq!(outcome, expected, "unexpected mapping for {outcome_json}");
+        join.abort();
+    }
 }
 
 #[tokio::test]

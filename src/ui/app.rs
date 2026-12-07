@@ -4,12 +4,13 @@
 //! loop and applies [`SlashAction`] side effects (start a prompt, new
 //! session, cancel, quit); the app itself never touches the network.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use serde_json::Value;
 
-use crate::acp::PromptEvent;
+use crate::acp::{PromptEvent, UsageCost};
 
 use super::header::HeaderInfo;
 use super::input::InputArea;
@@ -101,14 +102,25 @@ pub struct App {
     pub session_id: Option<String>,
     /// Token usage from the latest `usage_update`.
     pub usage: Option<(u64, u64)>,
+    /// Cumulative session cost from the latest `usage_update`, if the agent
+    /// reported one.
+    pub cost: Option<UsageCost>,
     /// Whether to echo thought chunks.
     pub echo_thoughts: bool,
     /// Whether thinking blocks start collapsed when created (per-block toggles flip individual blocks; the global toggle flips all of them).
     pub thoughts_collapsed: bool,
+    /// Whether the viewport shows the agent's raw Markdown instead of the
+    /// rendered form (`Ctrl+G` toggles; the status bar shows `[raw]`).
+    /// Session-only (not persisted).
+    pub raw_markdown: bool,
     /// Whether the welcome screen (snail art + name, pinned to the top-left
     /// of the viewport) is showing: up for a fresh conversation, dismissed by
     /// the first prompt, and back after `/new`.
     pub welcome: bool,
+    /// Whether the agent advertises the mid-turn steering extension (set from
+    /// the `initialize` result's `_meta.steering`). Ctrl+Enter steers only
+    /// when this is true; otherwise it falls back to the queue.
+    pub steering_supported: bool,
     /// The messages shown in the viewport.
     pub viewport: Viewport,
     /// The recent tool calls.
@@ -119,6 +131,14 @@ pub struct App {
     pub error: Option<String>,
     /// Whether a turn is in flight.
     pub turning: bool,
+    /// Messages submitted while a turn was in flight, sent automatically
+    /// (FIFO) when the current turn ends. See
+    /// `docs/proposals/steering-and-queue.md`.
+    queue: VecDeque<String>,
+    /// Whether the turn that just ended completed with a stop reason that
+    /// allows auto-delivering the next queued message (anything except
+    /// `cancelled`; errors and cancels clear it).
+    turn_completed: bool,
     /// Status for the status bar (e.g. "ready").
     pub status: String,
     /// The latest git summary for the status bar (refreshed in the
@@ -155,14 +175,19 @@ impl App {
             protocol_version: 1,
             session_id: None,
             usage: None,
+            cost: None,
             echo_thoughts,
             thoughts_collapsed,
+            raw_markdown: false,
+            steering_supported: false,
             welcome: true,
             viewport: Viewport::new(500),
             timeline: Timeline::new(timeline_limit),
             input: InputArea::new(),
             error: None,
             turning: false,
+            queue: VecDeque::new(),
+            turn_completed: false,
             status: "ready".to_string(),
             git: None,
             last_stop_reason: None,
@@ -190,6 +215,12 @@ impl App {
         self.protocol_version = protocol_version;
     }
 
+    /// Set the mid-turn steering capability (from `initialize`'s
+    /// `_meta.steering.supported`).
+    pub fn set_steering_supported(&mut self, supported: bool) {
+        self.steering_supported = supported;
+    }
+
     /// Set the session id (after `session/new`).
     pub fn set_session(&mut self, session_id: &str) {
         self.session_id = Some(session_id.to_string());
@@ -199,11 +230,17 @@ impl App {
     pub fn reset_conversation(&mut self) {
         let limit = self.timeline.limit();
         self.viewport = Viewport::new(500);
+        // The fresh viewport defaults to rendered Markdown; re-apply the
+        // session's raw/rendered choice.
+        self.viewport.set_markdown(!self.raw_markdown);
         self.timeline = Timeline::new(limit);
         self.usage = None;
+        self.cost = None;
         self.error = None;
         self.last_stop_reason = None;
         self.turning = false;
+        self.queue.clear();
+        self.turn_completed = false;
         self.status = "ready".to_string();
         self.stream_open = None;
         self.thought_started_at = None;
@@ -220,6 +257,7 @@ impl App {
             session_id: self.session_id.clone().unwrap_or_default(),
             workspace: self.workspace.clone(),
             usage: self.usage,
+            cost: self.cost.clone(),
         }
     }
 
@@ -291,16 +329,20 @@ impl App {
         match command {
             SlashCommand::Help => {
                 self.push_line(Line::System {
-                    text: "help: /new  /resume [id]  /forget <id|all>  /status  /help  /quit  /exit-plan\nkeys: Enter submit - Shift+Enter newline - Esc/Ctrl+C cancel - Ctrl+P cycle /plan - /exit-plan prefix - wheel or PageUp/PageDown scroll - Ctrl+Home/End jump - Tab toggle thinking - click a chevron to expand/collapse".to_string(),
+                    text: "help: /new  /resume [id]  /forget <id|all>  /status  /help  /quit|/exit  /exit-plan\nkeys: Enter submit (queues while working; /help, /status and /quit still run) - Ctrl+Enter steer while working - Shift+Enter newline - Esc/Ctrl+C cancel - Ctrl+Q clear queue - Ctrl+P cycle /plan - /exit-plan prefix - Ctrl+G raw markdown - wheel or PageUp/PageDown scroll - Ctrl+Home/End jump - Tab toggle thinking - click a chevron to expand/collapse".to_string(),
                     error: false,
                 });
                 SlashAction::None
             }
             SlashCommand::Status => {
-                let usage = self
+                let mut usage = self
                     .usage
                     .map(|(u, s)| format!("{u}/{s} tokens"))
                     .unwrap_or_else(|| "n/a".to_string());
+                if let Some(cost) = &self.cost {
+                    usage.push_str(" | ");
+                    usage.push_str(&super::header::format_cost(cost));
+                }
                 let session = self.session_id.as_deref().unwrap_or("(none)");
                 self.push_line(Line::System {
                     // Full session id (not truncated) so it can be copied for
@@ -350,6 +392,7 @@ impl App {
                 kind,
                 status,
                 terminal_id,
+                content,
                 raw,
             } => {
                 // Keep the timeline in sync (it drives the pinned terminal
@@ -368,6 +411,7 @@ impl App {
                     title: title.as_deref().unwrap_or("").to_string(),
                     status: status.clone(),
                     params: format_params(raw),
+                    content: content.clone(),
                     collapsed: true,
                 });
                 // A tool call interrupts any open streamed line.
@@ -377,6 +421,7 @@ impl App {
                 tool_call_id,
                 title,
                 status,
+                content,
                 ..
             } => {
                 self.timeline
@@ -386,6 +431,7 @@ impl App {
                     title.as_deref(),
                     status,
                     None, // updates never carry new params
+                    content.clone(),
                     self.display_width,
                 ) {
                     // Unknown id: surface the update as a new inline line so
@@ -397,21 +443,28 @@ impl App {
                         title: title.as_deref().unwrap_or("").to_string(),
                         status: status.clone(),
                         params: None,
+                        content: content.clone().unwrap_or_default(),
                         collapsed: true,
                     });
                     self.stream_open = None;
                 }
             }
-            PromptEvent::UsageUpdate { used, size, .. } => {
+            PromptEvent::UsageUpdate {
+                used, size, cost, ..
+            } => {
                 if let (Some(u), Some(s)) = (used.as_ref(), size.as_ref()) {
                     self.usage = Some((*u, *s));
                 } else if let Some(u) = used.as_ref() {
                     self.usage = Some((*u, self.usage.map(|(_, s)| s).unwrap_or(0)));
                 }
+                if let Some(c) = cost {
+                    self.cost = Some(c.clone());
+                }
             }
             PromptEvent::StopReason { stop_reason } => {
                 self.seal_open_thought();
                 self.turning = false;
+                self.turn_completed = stop_reason != "cancelled";
                 self.last_stop_reason = Some(stop_reason.clone());
                 self.status = if stop_reason == "end_turn" {
                     "ready".to_string()
@@ -422,6 +475,7 @@ impl App {
             PromptEvent::Error { message } => {
                 self.seal_open_thought();
                 self.turning = false;
+                self.turn_completed = false;
                 self.status = "error".to_string();
                 self.error = Some(message.clone());
             }
@@ -460,19 +514,29 @@ impl App {
     pub fn toggle_thoughts(&mut self) {
         self.thoughts_collapsed = !self.thoughts_collapsed;
         self.viewport
-            .set_all_thoughts_collapsed(self.thoughts_collapsed);
+            .set_all_thoughts_collapsed(self.thoughts_collapsed, self.display_width);
     }
 
     /// Toggles one collapsible block (thought or tool call) — clicking its
     /// chevron.
     pub fn toggle_collapsible(&mut self, index: usize) {
-        self.viewport.toggle_collapsed_at(index);
+        self.viewport.toggle_collapsed_at(index, self.display_width);
     }
 
     /// The live elapsed milliseconds of the currently open thought block.
     pub fn current_thought_elapsed_ms(&self) -> Option<u64> {
         self.thought_started_at
             .map(|t| t.elapsed().as_millis() as u64)
+    }
+
+    /// Ctrl+G: toggles between rendered Markdown and the raw agent text for
+    /// the whole viewport (session-only; the status bar shows `[raw]` while
+    /// raw mode is on). Row counts change with the toggle, so the reading
+    /// position is clamped to the new row count.
+    pub fn toggle_raw_markdown(&mut self) {
+        self.raw_markdown = !self.raw_markdown;
+        self.viewport.set_markdown(!self.raw_markdown);
+        self.viewport.clamp_scroll(self.display_width);
     }
 
     /// Toggles thought echoing at the config level.
@@ -487,9 +551,43 @@ impl App {
     pub fn begin_turn(&mut self) {
         self.seal_open_thought();
         self.turning = true;
+        self.turn_completed = false;
         self.stream_open = None;
         self.status = "working...".to_string();
         self.error = None;
+    }
+
+    /// Queues a message submitted while a turn was in flight. Returns the
+    /// new queue length (1 for the first queued message, so the caller can
+    /// explain the behavior once).
+    pub fn queue_message(&mut self, text: String) -> usize {
+        self.queue.push_back(text);
+        self.queue.len()
+    }
+
+    /// The number of queued messages (rendered as `[queued N]` in the status
+    /// bar).
+    pub fn queued_len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Clears the queue, returning how many messages were dropped.
+    pub fn clear_queue(&mut self) -> usize {
+        let cleared = self.queue.len();
+        self.queue.clear();
+        cleared
+    }
+
+    /// Pops the next queued message for automatic delivery — but only when
+    /// the turn that just ended completed with a stop reason that allows it
+    /// (not `cancelled`, not an error). Returns `None` otherwise (the queue
+    /// is kept; the user can send manually or clear it with Ctrl+Q).
+    pub fn take_queued_after_turn(&mut self) -> Option<String> {
+        if self.turn_completed {
+            self.queue.pop_front()
+        } else {
+            None
+        }
     }
 
     /// Appends a streamed chunk to the current line of the matching kind,
@@ -540,6 +638,7 @@ impl App {
     /// Records a cancelled turn.
     pub fn note_cancelled(&mut self) {
         self.turning = false;
+        self.turn_completed = false;
         self.status = "cancelled".to_string();
         self.push_line(Line::System {
             text: "turn cancelled".to_string(),
@@ -551,6 +650,7 @@ impl App {
     pub fn note_turn_error(&mut self, message: &str) {
         self.seal_open_thought();
         self.turning = false;
+        self.turn_completed = false;
         self.status = "error".to_string();
         self.error = Some(message.to_string());
     }
@@ -589,6 +689,7 @@ fn format_param_value(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::ToolContent;
 
     fn app() -> App {
         App::new(PathBuf::from("/ws"), true, true, 20)
@@ -625,6 +726,57 @@ mod tests {
         );
         assert_eq!(parse_slash("hello"), None);
         assert_eq!(parse_slash(" /help "), Some(SlashCommand::Help));
+    }
+
+    #[test]
+    fn queued_messages_send_in_order_after_a_completed_turn() {
+        let mut app = app();
+        app.begin_turn();
+        assert_eq!(app.queue_message("first".into()), 1);
+        assert_eq!(app.queue_message("second".into()), 2);
+        assert_eq!(app.queued_len(), 2);
+        // A normally completed turn delivers the queue FIFO.
+        app.handle_event(&PromptEvent::StopReason {
+            stop_reason: "end_turn".into(),
+        });
+        assert_eq!(app.take_queued_after_turn(), Some("first".into()));
+        assert_eq!(app.take_queued_after_turn(), Some("second".into()));
+        assert_eq!(app.take_queued_after_turn(), None);
+    }
+
+    #[test]
+    fn cancelled_turn_keeps_the_queue_without_auto_sending() {
+        let mut app = app();
+        app.begin_turn();
+        app.queue_message("later".into());
+        // A `cancelled` stop reason (or a user cancel) does not auto-deliver.
+        app.handle_event(&PromptEvent::StopReason {
+            stop_reason: "cancelled".into(),
+        });
+        assert_eq!(app.take_queued_after_turn(), None);
+        app.begin_turn();
+        app.note_cancelled();
+        assert_eq!(app.take_queued_after_turn(), None);
+        assert_eq!(app.queued_len(), 1);
+        // Ctrl+Q clears it and reports how many were dropped.
+        assert_eq!(app.clear_queue(), 1);
+        assert_eq!(app.clear_queue(), 0);
+    }
+
+    #[test]
+    fn errored_turn_keeps_the_queue_and_reset_clears_it() {
+        let mut app = app();
+        app.begin_turn();
+        app.queue_message("kept".into());
+        app.handle_event(&PromptEvent::Error {
+            message: "boom".into(),
+        });
+        assert_eq!(app.take_queued_after_turn(), None);
+        assert_eq!(app.queued_len(), 1);
+        // /new, /resume and friends drop the queue (it belonged to the old
+        // session).
+        app.reset_conversation();
+        assert_eq!(app.queued_len(), 0);
     }
 
     #[test]
@@ -746,9 +898,20 @@ mod tests {
         app.handle_event(&PromptEvent::UsageUpdate {
             used: Some(1200),
             size: Some(16000),
+            cost: Some(UsageCost {
+                amount: 0.04,
+                currency: "USD".to_string(),
+            }),
             raw: serde_json::json!({}),
         });
         assert_eq!(app.usage, Some((1200, 16000)));
+        assert_eq!(
+            app.cost,
+            Some(UsageCost {
+                amount: 0.04,
+                currency: "USD".to_string(),
+            })
+        );
     }
 
     #[test]
@@ -777,6 +940,10 @@ mod tests {
         assert!(text.contains("/help"), "missing help text: {text}");
         assert!(text.contains("/resume"), "missing /resume in help: {text}");
         assert!(text.contains("/forget"), "missing /forget in help: {text}");
+        assert!(
+            text.contains("/quit|/exit"),
+            "missing /exit in help: {text}"
+        );
     }
 
     #[test]
@@ -828,12 +995,14 @@ mod tests {
         app.handle_event(&PromptEvent::UsageUpdate {
             used: Some(1),
             size: Some(2),
+            cost: None,
             raw: serde_json::json!({}),
         });
         app.reset_conversation();
         assert!(app.viewport.is_empty());
         assert!(app.timeline.is_empty());
         assert_eq!(app.usage, None);
+        assert_eq!(app.cost, None);
         assert!(!app.turning);
     }
 
@@ -1045,6 +1214,7 @@ mod tests {
             kind: Some("read".into()),
             status: "in_progress".into(),
             terminal_id: None,
+            content: Vec::new(),
             raw: serde_json::json!({}),
         });
         assert_eq!(app.viewport.lines().len(), 1);
@@ -1071,6 +1241,7 @@ mod tests {
             kind: Some("read".into()),
             status: "in_progress".into(),
             terminal_id: None,
+            content: Vec::new(),
             raw: serde_json::json!({
                 "toolCallId": "c1",
                 "rawInput": { "path": "foo.txt", "limit": 100 },
@@ -1085,6 +1256,62 @@ mod tests {
     }
 
     #[test]
+    fn tool_call_content_is_stored_on_the_inline_line() {
+        let mut app = app();
+        app.handle_event(&PromptEvent::ToolCall {
+            tool_call_id: "c1".into(),
+            name: Some("grep_file".into()),
+            title: Some("grep -E -e foo".into()),
+            kind: Some("search".into()),
+            status: "in_progress".into(),
+            terminal_id: None,
+            content: vec![ToolContent::Text {
+                text: "src/main.rs:1:use foo;".into(),
+            }],
+            raw: serde_json::json!({}),
+        });
+        assert!(matches!(
+            &app.viewport.lines()[0],
+            Line::ToolCall { content, .. }
+                if matches!(content.as_slice(), [ToolContent::Text { text }] if text == "src/main.rs:1:use foo;")
+        ));
+    }
+
+    #[test]
+    fn tool_call_update_content_replaces_the_line_content() {
+        let mut app = app();
+        app.handle_event(&PromptEvent::ToolCall {
+            tool_call_id: "c1".into(),
+            name: Some("write_file".into()),
+            title: Some("Writing f.txt".into()),
+            kind: Some("edit".into()),
+            status: "in_progress".into(),
+            terminal_id: None,
+            content: Vec::new(),
+            raw: serde_json::json!({}),
+        });
+        app.handle_event(&PromptEvent::ToolCallUpdate {
+            tool_call_id: "c1".into(),
+            title: None,
+            status: "completed".into(),
+            content: Some(vec![ToolContent::Diff {
+                path: "f.txt".into(),
+                old_text: None,
+                new_text: "hello".into(),
+            }]),
+            raw: serde_json::json!({}),
+        });
+        assert!(matches!(
+            &app.viewport.lines()[0],
+            Line::ToolCall {
+                status,
+                content,
+                ..
+            } if status == "completed" && matches!(content.as_slice(), [ToolContent::Diff { new_text, .. }] if new_text == "hello")
+        ));
+    }
+
+    #[test]
     fn tool_call_without_raw_input_has_no_params() {
         let mut app = app();
         app.handle_event(&PromptEvent::ToolCall {
@@ -1094,6 +1321,7 @@ mod tests {
             kind: Some("read".into()),
             status: "in_progress".into(),
             terminal_id: None,
+            content: Vec::new(),
             raw: serde_json::json!({ "toolCallId": "c1" }),
         });
         assert!(matches!(
@@ -1112,12 +1340,14 @@ mod tests {
             kind: Some("execute".into()),
             status: "in_progress".into(),
             terminal_id: None,
+            content: Vec::new(),
             raw: serde_json::json!({}),
         });
         app.handle_event(&PromptEvent::ToolCallUpdate {
             tool_call_id: "c1".into(),
             title: Some("ls -la".into()),
             status: "completed".into(),
+            content: None,
             raw: serde_json::json!({}),
         });
         assert_eq!(app.viewport.lines().len(), 1);
@@ -1134,6 +1364,7 @@ mod tests {
             tool_call_id: "ghost".into(),
             title: Some("late update".into()),
             status: "completed".into(),
+            content: None,
             raw: serde_json::json!({}),
         });
         assert_eq!(app.viewport.lines().len(), 1);
@@ -1153,6 +1384,7 @@ mod tests {
             kind: Some("read".into()),
             status: "in_progress".into(),
             terminal_id: None,
+            content: Vec::new(),
             raw: serde_json::json!({}),
         });
         // The thought is sealed (duration stamped) by the tool-call push.
@@ -1170,5 +1402,36 @@ mod tests {
         });
         assert_eq!(app.viewport.lines().len(), 3);
         assert_eq!(app.viewport.lines()[2].text(), "after");
+    }
+
+    #[test]
+    fn toggle_raw_markdown_flips_the_viewport_and_round_trips() {
+        let mut app = app();
+        assert!(!app.raw_markdown);
+        assert!(app.viewport.markdown_enabled());
+        app.toggle_raw_markdown();
+        assert!(app.raw_markdown);
+        assert!(!app.viewport.markdown_enabled());
+        app.toggle_raw_markdown();
+        assert!(!app.raw_markdown);
+        assert!(app.viewport.markdown_enabled());
+    }
+
+    #[test]
+    fn toggle_raw_markdown_clamps_the_scroll_offset() {
+        let mut app = app();
+        app.handle_event(&PromptEvent::MessageChunk { text: "x".into() });
+        app.viewport.scroll_up(100);
+        app.toggle_raw_markdown();
+        assert!(app.viewport.scroll_offset() < app.viewport.row_count(app.viewport_width()));
+    }
+
+    #[test]
+    fn reset_conversation_keeps_the_raw_markdown_choice() {
+        let mut app = app();
+        app.toggle_raw_markdown();
+        app.reset_conversation();
+        assert!(app.raw_markdown);
+        assert!(!app.viewport.markdown_enabled());
     }
 }

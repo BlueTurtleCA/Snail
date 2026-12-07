@@ -6,6 +6,7 @@
 //! - [`header`]: the header line (pure rendering).
 //! - [`git`]: the status-bar repository summary (collector + formatting).
 //! - [`input`]: the multiline input buffer (pure).
+//! - [`markdown`]: assistant Markdown -> styled span rows (pure).
 //! - [`timeline`]: the tool-call timeline (pure).
 //! - [`app`]: the state machine tying it all together (pure).
 //! - [`render`]: ratatui widgets (rendering only).
@@ -19,6 +20,7 @@ pub mod git;
 pub(crate) mod guard;
 pub mod header;
 pub mod input;
+pub mod markdown;
 pub mod paste;
 pub mod render;
 pub mod timeline;

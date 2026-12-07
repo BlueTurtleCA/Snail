@@ -88,6 +88,19 @@ pub struct Behavior {
     /// The history to replay for a matching `session/load` (see [`Replay`]).
     /// `None` = plain id-echo load with no updates.
     pub replay: Option<Replay>,
+    /// Whether the `initialize` result advertises the mid-turn steering
+    /// extension (top-level `_meta.steering.supported`).
+    pub steering_supported: bool,
+    /// The `result` to answer `_session/steering` with (the extension's
+    /// `outcome` object, e.g. `{"outcome": "injected"}`). `None` answers
+    /// `{"outcome": "promptRequired", "reason": "noRunningTurn"}` — the
+    /// no-running-turn default.
+    pub steering_result: Option<Value>,
+    /// `usage_update` payloads the fake emits during the first prompt, after
+    /// the message chunks. Each entry is the `update` object (e.g.
+    /// `{"sessionUpdate": "usage_update", "used": 40000, "size": 280000}`);
+    /// the fake wraps it in a `session/update` envelope for the session.
+    pub usage_updates: Vec<Value>,
 }
 
 /// Writes one line to the fake's stdout (the client's stdin is separate).
@@ -279,20 +292,28 @@ async fn run(
                         logged_methods.lock().unwrap().push(method.clone());
                         match method.as_str() {
                             "initialize" => {
+                                let mut result = json!({
+                                    "protocolVersion": 1,
+                                    "agentCapabilities": {
+                                        "loadSession": true,
+                                        "sessionCapabilities": { "delete": {} },
+                                    },
+                                    "agentInfo": { "name": "fake-agent", "version": "1.0.0" },
+                                    "authMethods": [],
+                                });
+                                // The steering extension advertises support
+                                // at the top-level `_meta` of the result.
+                                if behavior.steering_supported {
+                                    result["_meta"] = json!({
+                                        "steering": { "supported": true }
+                                    });
+                                }
                                 write_line(
                                     &writer,
                                     &json!({
                                         "jsonrpc": "2.0",
                                         "id": id,
-                                        "result": {
-                                            "protocolVersion": 1,
-                                            "agentCapabilities": {
-                                                "loadSession": true,
-                                                "sessionCapabilities": { "delete": {} },
-                                            },
-                                            "agentInfo": { "name": "fake-agent", "version": "1.0.0" },
-                                            "authMethods": [],
-                                        }
+                                        "result": result,
                                     }),
                                 )
                                 .await;
@@ -400,6 +421,16 @@ async fn run(
                                 write_line(
                                     &writer,
                                     &json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                                )
+                                .await;
+                            }
+                            "_session/steering" => {
+                                let result = behavior.steering_result.clone().unwrap_or_else(|| {
+                                    json!({ "outcome": "promptRequired", "reason": "noRunningTurn" })
+                                });
+                                write_line(
+                                    &writer,
+                                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                                 )
                                 .await;
                             }

@@ -7,6 +7,74 @@
 
 use serde_json::Value;
 
+/// Content produced by a tool call, from the ACP `content` blocks carried on
+/// `tool_call` / `tool_call_update`. Terminal blocks surface separately (as
+/// `terminal_id`); image and session blocks are ignored (the UI cannot
+/// render them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolContent {
+    /// A `{type: "diff", path, oldText, newText}` block.
+    Diff {
+        path: String,
+        old_text: Option<String>,
+        new_text: String,
+    },
+    /// A `{type: "content", content: {type: "text", text}}` block.
+    Text { text: String },
+}
+
+/// Parses the `content` blocks of a tool-call update into [`ToolContent`]s,
+/// skipping block types the UI cannot render.
+fn parse_tool_content(update: &Value) -> Vec<ToolContent> {
+    let Some(blocks) = update.get("content").and_then(|c| c.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for block in blocks {
+        match block.get("type").and_then(|t| t.as_str()) {
+            Some("diff") => {
+                let Some(path) = block.get("path").and_then(|p| p.as_str()) else {
+                    continue;
+                };
+                let old_text = match block.get("oldText") {
+                    Some(value) if !value.is_null() => value.as_str().map(str::to_string),
+                    _ => None,
+                };
+                let Some(new_text) = block.get("newText").and_then(|t| t.as_str()) else {
+                    continue;
+                };
+                out.push(ToolContent::Diff {
+                    path: path.to_string(),
+                    old_text,
+                    new_text: new_text.to_string(),
+                });
+            }
+            Some("content") => {
+                let Some(inner) = block.get("content") else {
+                    continue;
+                };
+                if inner.get("type").and_then(|t| t.as_str()) == Some("text") {
+                    if let Some(text) = inner.get("text").and_then(|t| t.as_str()) {
+                        out.push(ToolContent::Text {
+                            text: text.to_string(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Cumulative session cost carried on a `usage_update` (`cost.amount` /
+/// `cost.currency`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageCost {
+    pub amount: f64,
+    pub currency: String,
+}
+
 /// A typed event from a `session/prompt` turn.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PromptEvent {
@@ -25,6 +93,8 @@ pub enum PromptEvent {
         kind: Option<String>,
         status: String,
         terminal_id: Option<String>,
+        /// The rendered content blocks (diffs, text output) on the call.
+        content: Vec<ToolContent>,
         /// The raw update payload (unchanged) for forward-compat.
         raw: Value,
     },
@@ -33,6 +103,10 @@ pub enum PromptEvent {
         tool_call_id: String,
         title: Option<String>,
         status: String,
+        /// The content blocks carried by the update. `None` when the update
+        /// has no `content` field at all (the previous content is kept);
+        /// `Some` replaces it wholesale, per the spec.
+        content: Option<Vec<ToolContent>>,
         /// The raw update payload (unchanged) for forward-compat.
         raw: Value,
     },
@@ -40,10 +114,12 @@ pub enum PromptEvent {
     Plan { raw: Value },
     /// A `compaction_update` notification.
     CompactionUpdate { raw: Value },
-    /// A `usage_update` notification (`used` / `size` in tokens).
+    /// A `usage_update` notification (`used` / `size` in tokens, optional
+    /// cumulative `cost`).
     UsageUpdate {
         used: Option<u64>,
         size: Option<u64>,
+        cost: Option<UsageCost>,
         /// The raw update payload (unchanged) for forward-compat.
         raw: Value,
     },
@@ -122,6 +198,7 @@ pub(crate) fn parse_update(notif: &Value, session_id: &str) -> Option<PromptEven
                 .unwrap_or("in_progress")
                 .to_string(),
             terminal_id: terminal_id_from_content(update),
+            content: parse_tool_content(update),
             raw,
         }),
         "tool_call_update" => Some(PromptEvent::ToolCallUpdate {
@@ -139,6 +216,7 @@ pub(crate) fn parse_update(notif: &Value, session_id: &str) -> Option<PromptEven
                 .and_then(|s| s.as_str())
                 .unwrap_or("in_progress")
                 .to_string(),
+            content: update.get("content").map(|_| parse_tool_content(update)),
             raw,
         }),
         "plan" => Some(PromptEvent::Plan { raw }),
@@ -146,6 +224,14 @@ pub(crate) fn parse_update(notif: &Value, session_id: &str) -> Option<PromptEven
         "usage_update" => Some(PromptEvent::UsageUpdate {
             used: update.get("used").and_then(|v| v.as_u64()),
             size: update.get("size").and_then(|v| v.as_u64()),
+            cost: update.get("cost").and_then(|c| {
+                let amount = c.get("amount")?.as_f64()?;
+                let currency = c.get("currency")?.as_str()?;
+                Some(UsageCost {
+                    amount,
+                    currency: currency.to_string(),
+                })
+            }),
             raw,
         }),
         _ => Some(PromptEvent::Raw {

@@ -6,12 +6,13 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line as TuiLine, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Padding, Paragraph},
 };
 
 use super::animation;
 use super::app::App;
 use super::input::{wrap_input_line, wrapped_cursor_position};
+use super::markdown::InlineStyle;
 use super::timeline::ToolStatus;
 use super::viewport::{DisplayRow, RowKind};
 
@@ -35,6 +36,26 @@ const TERMINAL_ROWS: usize = 6;
 /// Min and max input rows (grows with content, capped).
 const INPUT_MIN_ROWS: usize = 2;
 const INPUT_MAX_ROWS: usize = 5;
+/// The frame margin: one blank row/column on each side, so the UI never
+/// touches the terminal edges.
+const FRAME_MARGIN: u16 = 1;
+
+/// The background of fenced code-block rows (a subtle band, distinct from the
+/// default black viewport background).
+const CODE_BLOCK_BG: Color = Color::Rgb(38, 38, 38);
+
+/// The inner area the UI renders into: `area` shrunk by [`FRAME_MARGIN`] on
+/// every side. Shared by the renderer and the mouse hit-test so both agree
+/// on where things live (mouse coordinates are screen coordinates, and the
+/// shrunk rects are screen coordinates too).
+fn framed_area(area: Rect) -> Rect {
+    Rect {
+        x: area.x.saturating_add(FRAME_MARGIN),
+        y: area.y.saturating_add(FRAME_MARGIN),
+        width: area.width.saturating_sub(FRAME_MARGIN * 2),
+        height: area.height.saturating_sub(FRAME_MARGIN * 2),
+    }
+}
 
 /// The vertical layout of the TUI (shared by the renderer and the mouse
 /// hit-test so both agree on where things live).
@@ -48,6 +69,7 @@ pub fn screen_layout(
 
     Layout::vertical([
         Constraint::Length(1),                                  // header
+        Constraint::Length(1),                                  // blank space below the header
         Constraint::Min(2),                                     // viewport
         Constraint::Length(terminal_rows as u16),               // terminal pane
         Constraint::Length(1),                                  // blank space above the input
@@ -57,21 +79,23 @@ pub fn screen_layout(
     .split(area)
 }
 
-/// Renders the whole TUI into `frame`.
+/// Renders the whole TUI into `frame`, inside the one-cell [`FRAME_MARGIN`]
+/// (the frame cells stay blank).
 pub fn render(frame: &mut Frame, app: &App, terminal_view: Option<&TerminalView>) {
-    let layout = screen_layout(app, terminal_view, frame.area());
+    let layout = screen_layout(app, terminal_view, framed_area(frame.area()));
     let show_terminal = terminal_view.is_some() && app.timeline.pinned_terminal().is_some();
 
     render_header(frame, layout[0], app);
-    render_viewport(frame, layout[1], app);
+    // layout[1] is intentionally left blank: breathing room under the header.
+    render_viewport(frame, layout[2], app);
     if show_terminal {
         if let Some(view) = terminal_view {
-            render_terminal_pane(frame, layout[2], view);
+            render_terminal_pane(frame, layout[3], view);
         }
     }
-    // layout[3] is intentionally left blank: breathing room above the input.
-    render_input(frame, layout[4], app);
-    render_status(frame, layout[5], app);
+    // layout[4] is intentionally left blank: breathing room above the input.
+    render_input(frame, layout[5], app);
+    render_status(frame, layout[6], app);
 }
 
 fn input_rows(app: &App, terminal_width: u16) -> usize {
@@ -119,8 +143,8 @@ fn viewport_geometry(app: &App, area: Rect) -> (usize, Vec<(u16, DisplayRow)>) {
 }
 
 /// The welcome screen (shown until the first prompt): the snail art plus the
-/// app name, pinned near the top-left of the viewport — two lines down and
-/// indented four columns from the edge.
+/// app name and tagline, pinned near the top-left of the viewport — two
+/// lines down and indented four columns from the edge.
 fn welcome_lines() -> Vec<TuiLine<'static>> {
     const INDENT: &str = "    ";
     let mut lines: Vec<TuiLine> = vec![TuiLine::from(""), TuiLine::from("")];
@@ -168,7 +192,7 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
         lines.push(TuiLine::from(""));
     }
     for (_y, row) in &geometry {
-        lines.push(render_row(row));
+        lines.push(render_row(row, area.width as usize));
     }
 
     let paragraph = Paragraph::new(lines).style(Style::default().fg(Color::White));
@@ -184,8 +208,8 @@ pub fn collapsible_header_at(
     row: u16,
     col: u16,
 ) -> Option<usize> {
-    let layout = screen_layout(app, terminal_view, area);
-    let viewport_area = layout[1];
+    let layout = screen_layout(app, terminal_view, framed_area(area));
+    let viewport_area = layout[2];
     if col < viewport_area.x || col >= viewport_area.x + viewport_area.width {
         return None;
     }
@@ -200,22 +224,30 @@ pub fn collapsible_header_at(
     None
 }
 
-/// Renders one display row.
-fn render_row(row: &DisplayRow) -> TuiLine<'_> {
+/// Renders one display row. `width` is the viewport width used to pad
+/// code-block background bands to the full row.
+fn render_row(row: &DisplayRow, width: usize) -> TuiLine<'_> {
     match row.kind {
         RowKind::Separator => TuiLine::from(""),
         RowKind::User => TuiLine::from(Span::styled(
-            row.text.clone(),
+            row.text(),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         )),
-        RowKind::Assistant => TuiLine::from(Span::styled(
-            row.text.clone(),
-            Style::default().fg(Color::White),
-        )),
+        RowKind::Assistant => {
+            let mut line = TuiLine::from(
+                row.spans
+                    .iter()
+                    .map(|s| Span::styled(s.text.clone(), inline_style(&s.style)))
+                    .collect::<Vec<_>>(),
+            );
+            pad_code_band(&mut line, row, width);
+            line
+        }
         RowKind::ThoughtHeader => {
-            let mut parts = row.text.splitn(2, ' ');
+            let text = row.text();
+            let mut parts = text.splitn(2, ' ');
             let chevron = parts.next().unwrap_or("");
             let rest = parts.next().unwrap_or("");
             TuiLine::from(vec![
@@ -233,16 +265,21 @@ fn render_row(row: &DisplayRow) -> TuiLine<'_> {
                 ),
             ])
         }
-        RowKind::ThoughtBody => TuiLine::from(Span::styled(
-            row.text.clone(),
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
-        )),
+        RowKind::ThoughtBody => {
+            let mut line = TuiLine::from(
+                row.spans
+                    .iter()
+                    .map(|s| Span::styled(s.text.clone(), thought_inline_style(&s.style)))
+                    .collect::<Vec<_>>(),
+            );
+            pad_code_band(&mut line, row, width);
+            line
+        }
         RowKind::ToolCallHeader => {
             // "▸ <icon> <label>": chevron, kind icon, then the status-colored
             // label.
-            let mut parts = row.text.splitn(3, ' ');
+            let text = row.text();
+            let mut parts = text.splitn(3, ' ');
             let chevron = parts.next().unwrap_or("");
             let icon = parts.next().unwrap_or("");
             let label = parts.next().unwrap_or("");
@@ -266,18 +303,113 @@ fn render_row(row: &DisplayRow) -> TuiLine<'_> {
             ])
         }
         RowKind::ToolCallBody => TuiLine::from(Span::styled(
-            row.text.clone(),
+            row.text(),
             Style::default().fg(Color::DarkGray),
         )),
+        RowKind::ToolCallDiffRemove => {
+            TuiLine::from(Span::styled(row.text(), Style::default().fg(Color::Red)))
+        }
+        RowKind::ToolCallDiffAdd => {
+            TuiLine::from(Span::styled(row.text(), Style::default().fg(Color::Green)))
+        }
         RowKind::SystemNormal => TuiLine::from(Span::styled(
-            row.text.clone(),
+            row.text(),
             Style::default().fg(Color::DarkGray),
         )),
         RowKind::SystemError => TuiLine::from(Span::styled(
-            row.text.clone(),
+            row.text(),
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         )),
     }
+}
+
+/// Maps a Markdown [`InlineStyle`] onto a ratatui [`Style`]. Flags are
+/// additive; `code_block` is applied last so it wins over other faces inside
+/// code blocks.
+fn inline_style(style: &InlineStyle) -> Style {
+    let mut st = Style::default();
+    if style.bold {
+        st = st.add_modifier(Modifier::BOLD);
+    }
+    if style.italic {
+        st = st.add_modifier(Modifier::ITALIC);
+    }
+    if style.strikethrough {
+        st = st.add_modifier(Modifier::CROSSED_OUT);
+    }
+    if style.quote {
+        st = st.fg(Color::DarkGray).add_modifier(Modifier::ITALIC);
+    }
+    if style.quote_gutter {
+        st = st.fg(Color::DarkGray);
+    }
+    if style.heading_level > 0 {
+        st = st.fg(Color::Cyan).add_modifier(Modifier::BOLD);
+        if style.heading_level <= 2 {
+            st = st.add_modifier(Modifier::UNDERLINED);
+        }
+    }
+    if style.code {
+        st = st.fg(Color::Yellow);
+    }
+    if style.link {
+        st = st.add_modifier(Modifier::UNDERLINED);
+    }
+    if style.url {
+        st = st.fg(Color::DarkGray);
+    }
+    if style.marker {
+        st = st.fg(Color::Cyan);
+    }
+    if style.border {
+        st = st.fg(Color::DarkGray);
+    }
+    if style.code_block {
+        st = st.fg(Color::White).bg(CODE_BLOCK_BG);
+    }
+    st
+}
+
+/// Pads a row with background-coloured spaces so a code-block band reaches
+/// the right edge of the viewport (no-op when the row has no code block).
+fn pad_code_band(line: &mut TuiLine<'_>, row: &DisplayRow, width: usize) {
+    if row.spans.iter().any(|s| s.style.code_block) {
+        let used: usize = row.spans.iter().map(|s| s.text.chars().count()).sum();
+        if used < width {
+            line.spans.push(Span::styled(
+                " ".repeat(width - used),
+                Style::default().bg(CODE_BLOCK_BG),
+            ));
+        }
+    }
+}
+
+/// Maps a Markdown [`InlineStyle`] onto a thought-body face: the grayish base
+/// stays, with a few accents (bold, code, headings, links) so the structure
+/// is visible without breaking the dimmed look.
+fn thought_inline_style(style: &InlineStyle) -> Style {
+    let mut st = Style::default()
+        .fg(Color::DarkGray)
+        .add_modifier(Modifier::ITALIC);
+    if style.bold || style.heading_level > 0 {
+        st = st.add_modifier(Modifier::BOLD);
+    }
+    if style.heading_level > 0 && style.heading_level <= 2 {
+        st = st.add_modifier(Modifier::UNDERLINED);
+    }
+    if style.strikethrough {
+        st = st.add_modifier(Modifier::CROSSED_OUT);
+    }
+    if style.link {
+        st = st.add_modifier(Modifier::UNDERLINED);
+    }
+    if style.code {
+        st = st.fg(Color::Yellow);
+    }
+    if style.code_block {
+        st = st.fg(Color::White).bg(CODE_BLOCK_BG);
+    }
+    st
 }
 
 /// The status-bar color for a raw tool status string.
@@ -312,7 +444,8 @@ fn render_terminal_pane(frame: &mut Frame, area: Rect, view: &TerminalView) {
 /// Renders the input area. Long logical lines are word-wrapped into display
 /// segments and the box scrolls so the cursor stays visible.
 fn render_input(frame: &mut Frame, area: Rect, app: &App) {
-    let inner_width = area.width.saturating_sub(2).max(1) as usize;
+    // 2 for the border, 2 more for the horizontal padding.
+    let inner_width = area.width.saturating_sub(4).max(1) as usize;
     let inner_height = area.height.saturating_sub(2).max(1) as usize;
     let lines = app.input.lines();
 
@@ -342,7 +475,8 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App) {
         .collect();
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(" input ")
+        .padding(Padding::horizontal(1))
+        .title(" Prompt ")
         // Blue border while the buffer is in plan mode (starts with /plan).
         .border_style(if app.plan_active() {
             Style::default().fg(Color::Blue)
@@ -356,7 +490,7 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App) {
     // wrap scroll, and keep it off the right border).
     let cursor_x = area
         .x
-        .saturating_add(1)
+        .saturating_add(2)
         .saturating_add(cursor_col.min(inner_width.saturating_sub(1)) as u16);
     let cursor_y = area
         .y
@@ -368,7 +502,17 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App) {
 /// Renders the status bar (1 row): the status text on the left and the git
 /// summary (when the workspace is a repository) on the right.
 fn render_status(frame: &mut Frame, area: Rect, app: &App) {
-    let mode = if app.plan_active() { "[plan] " } else { "" };
+    let mut mode = String::new();
+    if app.plan_active() {
+        mode.push_str("[plan] ");
+    }
+    if app.raw_markdown {
+        mode.push_str("[raw] ");
+    }
+    let queued = app.queued_len();
+    if queued > 0 {
+        mode.push_str(&format!("[queued {queued}] "));
+    }
     let (text, fg) = if let Some(error) = &app.error {
         (format!(" error: {error} "), Color::Red)
     } else if app.turning {
@@ -437,18 +581,56 @@ mod tests {
     fn welcome_screen_shows_snail_and_name_upper_left() {
         let app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
         let rows = render_rows(&app, 60, 20);
-        // The viewport starts on the row below the header (row index 1); the
-        // hero is offset two lines down from there.
-        assert_eq!(rows[1].trim(), "", "hero offset rows should be blank");
-        assert_eq!(rows[2].trim(), "", "hero offset rows should be blank");
-        // The art is indented four columns from the viewport's left edge.
+        // Row 0 is the frame, the header sits on row 1, row 2 is the
+        // breathing room, and the viewport starts on row 3; the hero is
+        // offset two lines down from there.
+        assert_eq!(rows[3].trim(), "", "hero offset rows should be blank");
+        assert_eq!(rows[4].trim(), "", "hero offset rows should be blank");
+        // The art is indented four columns inside the viewport, plus the
+        // frame margin.
+        let prefix = " ".repeat(FRAME_MARGIN as usize + 4);
         assert!(
-            rows[3].starts_with("    .----."),
+            rows[5].starts_with(&format!("{prefix}.----.")),
             "snail art missing from the expected spot: {rows:?}"
         );
-        // The name sits underneath the art, indented to match.
+        // The name and tagline sit underneath the art, indented to match.
         let joined = rows.join("\n");
-        assert!(joined.contains("    Snail"), "name missing: {rows:?}");
+        assert!(
+            joined.contains("Snail ACP Client"),
+            "name missing: {rows:?}"
+        );
+        assert!(
+            joined.contains("If you can dream it"),
+            "tagline missing: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn ui_keeps_a_one_cell_frame() {
+        let app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|f| render(f, &app, None)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let blank = |x: u16, y: u16| {
+            buffer
+                .cell((x, y))
+                .map(|c| c.symbol() == " ")
+                .unwrap_or(true)
+        };
+        // The outer ring is entirely blank ...
+        for x in 0..60 {
+            assert!(blank(x, 0), "top frame row has content at ({x}, 0)");
+            assert!(blank(x, 19), "bottom frame row has content at ({x}, 19)");
+        }
+        for y in 0..20 {
+            assert!(blank(0, y), "left frame column has content at (0, {y})");
+            assert!(blank(59, y), "right frame column has content at (59, {y})");
+        }
+        // ... and the header sits just inside the top frame row.
+        assert!(
+            (1..59).any(|x| !blank(x, 1)),
+            "header missing just inside the frame"
+        );
     }
 
     #[test]
@@ -462,5 +644,108 @@ mod tests {
             "snail art still visible after the first prompt: {rows:?}"
         );
         assert!(!joined.contains("Snail"), "name still visible: {rows:?}");
+    }
+
+    /// Renders `app` and returns the backend buffer for style assertions.
+    fn render_buffer(app: &App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| render(f, app, None)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn rendered_mode_strips_markdown_markers() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.note_user_message("hi");
+        app.handle_event(&crate::acp::PromptEvent::MessageChunk {
+            text: "**bold** text".into(),
+        });
+        let rows = render_rows(&app, 60, 20);
+        assert!(
+            rows.iter().any(|r| r.contains("bold text")),
+            "rendered text missing: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.contains("**bold**")),
+            "markers still visible: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn raw_mode_shows_markdown_verbatim_and_flags_the_status_bar() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.note_user_message("hi");
+        app.handle_event(&crate::acp::PromptEvent::MessageChunk {
+            text: "**bold** text".into(),
+        });
+        app.toggle_raw_markdown();
+        let rows = render_rows(&app, 60, 20);
+        assert!(
+            rows.iter().any(|r| r.contains("**bold** text")),
+            "raw text missing: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.contains("[raw]")),
+            "status bar missing [raw]: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn queued_messages_flag_the_status_bar() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        assert!(
+            !render_rows(&app, 60, 20)
+                .iter()
+                .any(|r| r.contains("[queued"))
+        );
+        app.begin_turn();
+        app.queue_message("next".into());
+        app.queue_message("later".into());
+        let rows = render_rows(&app, 60, 20);
+        assert!(
+            rows.iter().any(|r| r.contains("[queued 2]")),
+            "status bar missing [queued 2]: {rows:?}"
+        );
+        // The indicator is there while working and gone once cleared.
+        app.clear_queue();
+        assert!(
+            !render_rows(&app, 60, 20)
+                .iter()
+                .any(|r| r.contains("[queued"))
+        );
+    }
+
+    #[test]
+    fn headings_render_cyan_underlined_and_code_blocks_get_a_band() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.note_user_message("hi");
+        app.handle_event(&crate::acp::PromptEvent::MessageChunk {
+            text: "# Title\n\n```rust\nfn x() {}\n```\n".into(),
+        });
+        let buffer = render_buffer(&app, 60, 20);
+        let mut heading = false;
+        let mut band = false;
+        for y in 0..20 {
+            for x in 0..60 {
+                let Some(cell) = buffer.cell((x, y)) else {
+                    continue;
+                };
+                let st = cell.style();
+                // h1 headings: cyan + bold + underlined (user lines are cyan +
+                // bold *without* underline, so this is unambiguous).
+                if st.fg == Some(Color::Cyan)
+                    && st
+                        .add_modifier
+                        .contains(Modifier::BOLD | Modifier::UNDERLINED)
+                {
+                    heading = true;
+                }
+                if st.bg == Some(CODE_BLOCK_BG) {
+                    band = true;
+                }
+            }
+        }
+        assert!(heading, "no cyan underlined heading cell found");
+        assert!(band, "no code-block background cell found");
     }
 }

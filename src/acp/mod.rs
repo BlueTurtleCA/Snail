@@ -15,7 +15,7 @@ pub mod launcher;
 pub mod tools;
 pub mod transport;
 
-pub use client::{AcpClient, InitializeResult, PromptStream};
-pub use events::PromptEvent;
+pub use client::{AcpClient, InitializeResult, PromptStream, SteeringOutcome};
+pub use events::{PromptEvent, ToolContent, UsageCost};
 pub use launcher::{LaunchError, ShutdownOutcome, SpawnedServer, spawn as spawn_agent, spawn_argv};
 pub use transport::{DEFAULT_TIMEOUT, Transport, TransportError};

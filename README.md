@@ -2,12 +2,27 @@
 
 Snail is an ACP client written in Rust — BYOA like Terrapin, but to the terminal.
 
-It speaks ACP (Agent Client Protocol) over stdio. The project is being built out
-in stages (see `Plans/`): Plan 01 is the scaffold and packaging baseline; Plan 02 is the ACP transport (client facade, launcher, `snail acp ping`); Plan 03 is the client-side fs and terminal handlers (workspace-confined); Plan 04 is the interactive TUI (`snail`) with headless `--print` / `--json` modes.
+It speaks ACP (Agent Client Protocol) over stdio and works with any
+ACP-compliant agent — Terrapin, for example. The agent brings its own model,
+tools and session storage; Snail provides the terminal experience: an
+interactive TUI, headless one-shot modes, and client-side file/process access
+confined to the workspace.
 
-## Status
+## Features
 
-Plan 04 adds the interactive terminal UI (`src/ui/`) and the headless one-shot modes (`--print`, `--json`); Plan 03 implements the ACP transport and the fs/terminal handlers in `src/acp/`: the stdio client (`initialize`, sessions, prompt streams, cancellation), `snail acp ping` as a development tool, and the server-initiated `fs/read_text_file` / `fs/write_text_file` / `terminal/create` / `terminal/output` / `terminal/wait_for_exit` / `terminal/kill` / `terminal/release` requests. File and process access is mediated by the client, confined to the session's workspace root. See `Plans/03-client-tools.md` for the design and `AGENTS.md` for development commands.
+- **Interactive TUI** (ratatui): streaming chat with user/assistant/thought
+  blocks, collapsible thinking, a tool-call timeline, mouse scrolling, and a
+  live git summary in the status bar.
+- **Headless modes**: `--print` streams the answer to stdout; `--json` emits
+  one NDJSON event per session update.
+- **Client-side tools**: `fs/read_text_file`, `fs/write_text_file` and the
+  `terminal/*` requests are served by Snail, confined to the session's
+  workspace root.
+- **Plan mode**: a `/plan` prompt runs that turn in a read-only sandbox —
+  file writes and terminal commands are rejected.
+- **Sessions**: a Snail-side log (`~/.snail/sessions.toml`) makes past
+  sessions resumable (`/resume`, replaying the agent's stored history when
+  the agent supports `loadSession`) and forgettable (`/forget`).
 
 ## Install
 
@@ -24,11 +39,11 @@ This builds and installs the `snail` binary into `~/.cargo/bin`.
 Requires a stable Rust toolchain (edition 2024, MSRV 1.85 — see `rust-version` in `Cargo.toml`).
 
 ```sh
-cargo build                # build
-cargo test --locked        # run the test suite
-cargo fmt --check          # formatting check (run `cargo fmt` to fix)
-cargo clippy --locked -- -D warnings   # lint
-cargo doc --no-deps        # build docs
+cargo build                                          # build
+cargo test --locked                                  # run the test suite
+cargo fmt --check                                    # formatting check (run `cargo fmt` to fix)
+cargo clippy --locked --all-targets -- -D warnings   # lint
+cargo doc --no-deps                                  # build docs
 ```
 
 See `AGENTS.md` for the exact commands CI runs.
@@ -50,9 +65,27 @@ snail ui                               # explicit TUI (errors if stdout is not a
   cancelled/error, 2 on setup errors.
 - `--json` emits one NDJSON object per session update (message chunks, tool
   calls, usage) followed by a final `{"type":"stop","stopReason":...}` line.
-- In the TUI: Enter submits, Shift+Enter inserts a newline, Esc/Ctrl+C cancels
-  the turn (or quits when idle), Tab toggles thoughts, PageUp/PageDown scroll,
-  and `/help` / `/status` / `/quit` / `/new` / `/resume [id]` / `/forget <id|all>` manage the session. Sessions are logged in `~/.snail/sessions.toml` (capped at 50 entries / 30 days, pruned on every write); a session becomes resumable once it has a prompt — `/resume` lists the workspace's resumable sessions (the current one is excluded, since resuming it is a no-op) — and resuming replays the agent's stored history into the viewport when the agent supports `loadSession`. `/forget` drops entries from that same list; `/forget all` clears the log for the current workspace.
+
+### TUI keys and commands
+
+- **Keys**: Enter submits, Shift+Enter inserts a newline, Esc/Ctrl+C cancels
+  the turn (or quits when idle), Tab toggles thinking blocks, the mouse wheel
+  and PageUp/PageDown scroll, Ctrl+Home/End jump, Ctrl+P cycles plan mode,
+  and clicking a block's chevron expands/collapses it.
+- **Plan mode**: start a prompt with `/plan` to run that turn in a read-only
+  sandbox (file writes and terminal commands are rejected); `/exit-plan`
+  turns plan mode off.
+- **Commands**: `/help`, `/status`, `/quit` (or `/exit`), `/new`,
+  `/resume [id]`, `/forget <id|all>`.
+- **Sessions**: sessions are logged in `~/.snail/sessions.toml` (capped at 50
+  entries / 30 days, pruned on every write). A session becomes resumable once
+  it has a prompt; `/resume` lists the workspace's resumable sessions (the
+  current one is excluded, since resuming it is a no-op) and replays the
+  agent's stored history into the viewport when the agent supports
+  `loadSession`. `/forget` drops entries from that same list; `/forget all`
+  clears the log for the current workspace.
+
+## Configuration
 
 Configuration lives in `~/.snail/config.toml` (or the file named by
 `SNAIL_CONFIG`). Precedence: CLI flags > env vars > config file > defaults.
@@ -67,12 +100,13 @@ workspace = "/path/to/project"   # default: the current directory
 
 [ui]
 echo_thoughts = true
+thoughts_collapsed = true        # thinking blocks start collapsed
 tool_timeline_limit = 20
-startup_animation = true          # the snail slinking across the screen on launch
-startup_animation_ms = 2000       # total animation length (the startup work runs during it)
+startup_animation = true         # the snail slinking across the screen on launch
+startup_animation_ms = 2000      # total animation length (the startup work runs during it)
 
 [jobs]
-concurrency = 1                   # placeholder; the job queue lands in Plan 05
+concurrency = 1                 # reserved; the job queue is not implemented yet
 ```
 
 Env vars: `SNAIL_ACP_SERVER_COMMAND` (server command line; the same value
@@ -107,3 +141,7 @@ It drives a real Terrapin through the default wiring (real fs/terminal handlers,
 counters), asks the agent to write a file, run a command and read the file back, and asserts
 the calls went through the client. The test fails loudly if the agent falls back to its own
 local tools or if the model server is unreachable.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

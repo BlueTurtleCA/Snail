@@ -28,6 +28,25 @@ pub struct InitializeResult {
     pub agent_capabilities: Value,
     pub agent_info: Value,
     pub auth_methods: Value,
+    /// Whether the agent advertises the mid-turn steering extension (top-level
+    /// `_meta.steering.supported` in the `initialize` result).
+    pub steering_supported: bool,
+}
+
+/// The outcome of a [`AcpClient::steer_session`] request (the mid-turn
+/// steering extension).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteeringOutcome {
+    /// The message joined the running turn.
+    Injected,
+    /// The turn had already settled and the agent started a new detached one
+    /// (the legacy behavior; snail re-sends via `session/prompt` so it owns
+    /// the turn).
+    StartedNewTurn,
+    /// The turn had already settled; the message was NOT consumed and the
+    /// client owns delivery via an ordinary `session/prompt`. Also the
+    /// reading for any unknown `outcome` value — the safe fallback.
+    PromptRequired,
 }
 
 /// Stream of typed events from a `session/prompt` turn.
@@ -60,6 +79,10 @@ impl Drop for PromptStream {
 /// How long the replay drain waits for the next `session/update` before
 /// considering the history complete (see [`AcpClient::load_session`]).
 const REPLAY_QUIET_PERIOD: Duration = Duration::from_millis(250);
+
+/// How long a `_session/steering` request may take before snail gives up on
+/// it (see [`AcpClient::steer_session`]).
+const STEERING_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The async client facade. Cheap to clone (the inner state is shared).
 #[derive(Clone)]
@@ -154,11 +177,21 @@ impl AcpClient {
             .cloned()
             .unwrap_or(Value::Array(vec![]));
 
+        // The steering extension advertises support at the TOP-LEVEL `_meta`
+        // of the initialize result (a sibling of `agentCapabilities`).
+        let steering_supported = result
+            .get("_meta")
+            .and_then(|meta| meta.get("steering"))
+            .and_then(|steering| steering.get("supported"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
         Ok(InitializeResult {
             protocol_version,
             agent_capabilities,
             agent_info,
             auth_methods,
+            steering_supported,
         })
     }
 
@@ -300,6 +333,34 @@ impl AcpClient {
             .transport
             .send_notification("session/cancel", &json!({"sessionId": session_id}))
             .await
+    }
+
+    /// Sends a `_session/steering` request (the mid-turn steering extension):
+    /// delivers `text` to the session's running turn. Only meaningful when
+    /// the agent advertised support via `_meta.steering` in `initialize`.
+    ///
+    /// An unknown `outcome` value is read as [`SteeringOutcome::PromptRequired`]
+    /// — the safe fallback: the message was not consumed and the client owns
+    /// delivery. The timeout is deliberately far below [`DEFAULT_TIMEOUT`]:
+    /// a supporting agent answers promptly, a non-supporting one may never
+    /// answer, and the caller falls back to queueing on error.
+    pub async fn steer_session(
+        &self,
+        session_id: &str,
+        text: &str,
+    ) -> Result<SteeringOutcome, TransportError> {
+        let params = json!({"sessionId": session_id, "prompt": text});
+        let result = self
+            .inner
+            .transport
+            .send_request_and_wait("_session/steering", &params, STEERING_TIMEOUT)
+            .await?;
+        let outcome = result.get("outcome").and_then(|v| v.as_str()).unwrap_or("");
+        Ok(match outcome {
+            "injected" => SteeringOutcome::Injected,
+            "startedNewTurn" => SteeringOutcome::StartedNewTurn,
+            _ => SteeringOutcome::PromptRequired,
+        })
     }
 
     /// Sends `session/delete` and best-effort awaits the response (short

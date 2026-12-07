@@ -17,6 +17,10 @@ serde_json = "1"
 ratatui = "0.29.0"
 crossterm = "0.28"
 toml = "1.2.3"
+# Markdown rendering for the TUI viewport (see docs/proposals/pulldown-cmark.md).
+pulldown-cmark = { version = "0.13", default-features = false }
+# Line-level diffing for tool-call diff blocks (see docs/proposals/similar.md).
+similar = "3"
 
 [lints.rust]
 unsafe_code = "forbid"

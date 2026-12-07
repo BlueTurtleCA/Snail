@@ -5,6 +5,8 @@ use std::path::Path;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use crate::acp::UsageCost;
+
 /// The header's data source.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeaderInfo {
@@ -20,6 +22,8 @@ pub struct HeaderInfo {
     pub workspace: std::path::PathBuf,
     /// Token usage (used, size) from the latest `usage_update`, if any.
     pub usage: Option<(u64, u64)>,
+    /// Cumulative session cost from the latest `usage_update`, if any.
+    pub cost: Option<UsageCost>,
 }
 
 /// Renders the header line. The title is truncated to `width` (minus the
@@ -27,13 +31,17 @@ pub struct HeaderInfo {
 pub fn header_line(info: &HeaderInfo, width: usize) -> Line<'static> {
     let session_short = shorten_session(&info.session_id);
     let workspace = info.workspace.display().to_string();
-    let usage = match info.usage {
+    let mut usage = match info.usage {
         Some((used, size)) if size > 0 => {
             let pct = (used as f64) / (size as f64) * 100.0;
             format!("{used}/{size} tok ({pct:.0}%)")
         }
         _ => "-".to_string(),
     };
+    if let Some(cost) = &info.cost {
+        usage.push_str(" | ");
+        usage.push_str(&format_cost(cost));
+    }
 
     let usage_width = usage.chars().count() + 2; // trailing separator
     let title_width = width.saturating_sub(usage_width);
@@ -55,6 +63,16 @@ pub fn header_line(info: &HeaderInfo, width: usize) -> Line<'static> {
         Span::styled("  ", Style::default().fg(Color::DarkGray)),
         Span::styled(usage, Style::default().fg(Color::Yellow)),
     ])
+}
+
+/// Formats a cumulative session cost: `$0.05` for USD, `0.05 credits` for
+/// anything else (the spec allows non-currency units).
+pub fn format_cost(cost: &UsageCost) -> String {
+    if cost.currency.eq_ignore_ascii_case("usd") {
+        format!("${:.2}", cost.amount)
+    } else {
+        format!("{:.2} {}", cost.amount, cost.currency)
+    }
 }
 
 /// Shortens a session id for display (first 8 chars).
@@ -88,6 +106,7 @@ pub fn new_info(
     session_id: &str,
     workspace: &Path,
     usage: Option<(u64, u64)>,
+    cost: Option<UsageCost>,
 ) -> HeaderInfo {
     HeaderInfo {
         agent_name: agent_name.to_string(),
@@ -96,6 +115,7 @@ pub fn new_info(
         session_id: session_id.to_string(),
         workspace: workspace.to_path_buf(),
         usage,
+        cost,
     }
 }
 
@@ -118,6 +138,7 @@ mod tests {
             "sess-1234567",
             Path::new("/ws"),
             Some((1500, 16000)),
+            None,
         );
         let line = header_line(&info, 200);
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
@@ -126,8 +147,49 @@ mod tests {
     }
 
     #[test]
+    fn header_renders_cost() {
+        let info = new_info(
+            "Terrapin",
+            "1.0.0",
+            1,
+            "sess-1234567",
+            Path::new("/ws"),
+            Some((1500, 16000)),
+            Some(UsageCost {
+                amount: 0.045,
+                currency: "USD".to_string(),
+            }),
+        );
+        let line = header_line(&info, 200);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(
+            text.contains("$0.05") || text.contains("$0.04"),
+            "missing cost: {text}"
+        );
+
+        let credits = new_info(
+            "Terrapin",
+            "1.0.0",
+            1,
+            "sess",
+            Path::new("/ws"),
+            Some((1, 100)),
+            Some(UsageCost {
+                amount: 12.5,
+                currency: "credits".to_string(),
+            }),
+        );
+        let line = header_line(&credits, 200);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(
+            text.contains("12.50 credits"),
+            "missing credit cost: {text}"
+        );
+    }
+
+    #[test]
     fn header_renders_without_usage() {
-        let info = new_info("Terrapin", "1.0.0", 1, "sess", Path::new("/ws"), None);
+        let info = new_info("Terrapin", "1.0.0", 1, "sess", Path::new("/ws"), None, None);
         let line = header_line(&info, 200);
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(text.contains("-"), "missing placeholder usage: {text}");
@@ -141,6 +203,7 @@ mod tests {
             1,
             "sess-1234567",
             Path::new("/some/very/long/workspace/path/that/wont/fit"),
+            None,
             None,
         );
         let line = header_line(&info, 40);

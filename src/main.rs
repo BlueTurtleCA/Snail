@@ -196,6 +196,7 @@ async fn run_ui(cli: &Cli) -> i32 {
         config.tool_timeline_limit,
     );
     app.set_agent_info(&agent_name, &agent_version, info.protocol_version);
+    app.set_steering_supported(info.steering_supported);
 
     // TUI (creates/reuses the session itself; errors are shown in the UI).
     let agent_log = server.stderr_log_path().map(|p| p.to_path_buf());

@@ -1,7 +1,17 @@
 //! The message viewport: a bounded, scrollable list of typed lines.
 //!
 //! Pure state + pure wrapping logic (no I/O), so the rendering and scrolling
-//! behaviour is unit-testable. Wrapping is character-based.
+//! behaviour is unit-testable. Wrapping is character-based. Assistant lines
+//! optionally render through [`super::markdown`] (styled spans); every other
+//! line kind stays verbatim.
+
+use std::time::Duration;
+
+use similar::{ChangeTag, TextDiff};
+
+use crate::acp::events::ToolContent;
+
+use super::markdown::TextSpan;
 
 /// A single viewport line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +34,8 @@ pub enum Line {
     /// `status` is the raw agent status string, updated in place by
     /// `tool_call_update` notifications. `params` is the pre-formatted tool
     /// input (from the ACP `rawInput`), shown in the expanded detail.
+    /// `content` is the tool's output (diffs, text) from the ACP `content`
+    /// blocks, also shown in the expanded detail.
     ToolCall {
         id: String,
         kind: String,
@@ -31,6 +43,7 @@ pub enum Line {
         title: String,
         status: String,
         params: Option<String>,
+        content: Vec<ToolContent>,
         collapsed: bool,
     },
     /// A UI system message (red when an error).
@@ -90,24 +103,74 @@ pub enum RowKind {
     ToolCallHeader,
     /// The body of an expanded tool-call block (indented).
     ToolCallBody,
+    /// A removed line of a tool-call diff (red).
+    ToolCallDiffRemove,
+    /// An added line of a tool-call diff (green).
+    ToolCallDiffAdd,
     /// A system message (dimmed).
     SystemNormal,
     /// An error system message (red).
     SystemError,
 }
 
-/// A rendered row: the text plus a styling hint.
+/// A rendered row: the styled spans plus a styling hint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayRow {
     /// Index of the logical line this row belongs to (`None` for separators).
     pub line_idx: Option<usize>,
     /// The row's kind.
     pub kind: RowKind,
-    /// The row text (wrapped to width).
-    pub text: String,
+    /// The row's styled spans (a single plain span for non-markdown rows).
+    pub spans: Vec<TextSpan>,
     /// The raw tool status (only set on [`RowKind::ToolCallHeader`] rows; the
     /// renderer colors the label by it).
     pub status: Option<String>,
+}
+
+impl DisplayRow {
+    /// A row made of a single plain (unstyled) span.
+    pub fn plain(line_idx: Option<usize>, kind: RowKind, text: impl Into<String>) -> Self {
+        Self {
+            line_idx,
+            kind,
+            spans: vec![TextSpan::plain(text)],
+            status: None,
+        }
+    }
+
+    /// The concatenated row text (spans joined).
+    pub fn text(&self) -> String {
+        self.spans
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<String>()
+    }
+}
+
+/// Formats a duration for the thought header: under a minute it stays
+/// compact (`42s`, `<1s`); a minute or longer is spelled out (`1 minute 12
+/// seconds`, `2 minutes`).
+fn format_duration(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs == 0 {
+        "<1s".to_string()
+    } else if secs < 60 {
+        format!("{secs}s")
+    } else {
+        let minutes = secs / 60;
+        let seconds = secs % 60;
+        let mut parts = vec![format!(
+            "{minutes} minute{}",
+            if minutes == 1 { "" } else { "s" }
+        )];
+        if seconds > 0 {
+            parts.push(format!(
+                "{seconds} second{}",
+                if seconds == 1 { "" } else { "s" }
+            ));
+        }
+        parts.join(" ")
+    }
 }
 
 /// The header text for a thought block: chevron + "Thinking" + duration.
@@ -116,14 +179,7 @@ pub struct DisplayRow {
 fn thought_header_text(collapsed: bool, duration_ms: Option<u64>, live_ms: Option<u64>) -> String {
     let chevron = if collapsed { "▸" } else { "▾" };
     let suffix = match duration_ms.or(live_ms) {
-        Some(ms) => {
-            let secs = ms / 1000;
-            if secs == 0 {
-                " (<1s)".to_string()
-            } else {
-                format!(" ({secs}s)")
-            }
-        }
+        Some(ms) => format!(" ({})", format_duration(ms)),
         None => String::new(),
     };
     format!("{chevron} Thinking{suffix}")
@@ -142,23 +198,28 @@ fn wrapped_lines_keep_paragraphs(text: &str, width: usize) -> Vec<String> {
 /// Pushes one or more body rows for a non-thought line (wrapped to width).
 fn body_rows(rows: &mut Vec<DisplayRow>, line_idx: usize, kind: RowKind, text: &str, width: usize) {
     for wrapped in wrapped_lines_keep_paragraphs(text, width) {
-        rows.push(DisplayRow {
-            line_idx: Some(line_idx),
-            kind,
-            text: wrapped,
-            status: None,
-        });
+        rows.push(DisplayRow::plain(Some(line_idx), kind, wrapped));
+    }
+}
+
+/// Prepends the two-column thought indent to a laid-out row (blank rows stay
+/// blank).
+fn indent_thought_spans(spans: &mut [TextSpan]) {
+    if let Some(first) = spans.first_mut() {
+        first.text.insert_str(0, "  ");
     }
 }
 
 /// Pushes the header row of a thought block, plus indented body rows when
-/// expanded.
+/// expanded. With `markdown` on, the body renders through [`super::markdown`]
+/// (styled spans); otherwise it stays verbatim text.
 fn thought_rows(
     rows: &mut Vec<DisplayRow>,
     line_idx: usize,
     line: &Line,
     width: usize,
     live_ms: Option<u64>,
+    markdown: bool,
 ) {
     let Line::Thought {
         text,
@@ -168,21 +229,31 @@ fn thought_rows(
     else {
         unreachable!("thought_rows called with a non-thought line");
     };
-    rows.push(DisplayRow {
-        line_idx: Some(line_idx),
-        kind: RowKind::ThoughtHeader,
-        text: thought_header_text(*collapsed, *duration_ms, live_ms),
-        status: None,
-    });
+    rows.push(DisplayRow::plain(
+        Some(line_idx),
+        RowKind::ThoughtHeader,
+        thought_header_text(*collapsed, *duration_ms, live_ms),
+    ));
     if !collapsed {
         let body_width = width.saturating_sub(2).max(1);
-        for wrapped in wrapped_lines_keep_paragraphs(text, body_width) {
-            rows.push(DisplayRow {
-                line_idx: Some(line_idx),
-                kind: RowKind::ThoughtBody,
-                text: format!("  {wrapped}"),
-                status: None,
-            });
+        if markdown {
+            for mut spans in super::markdown::layout(text, body_width) {
+                indent_thought_spans(&mut spans);
+                rows.push(DisplayRow {
+                    line_idx: Some(line_idx),
+                    kind: RowKind::ThoughtBody,
+                    spans,
+                    status: None,
+                });
+            }
+        } else {
+            for wrapped in wrapped_lines_keep_paragraphs(text, body_width) {
+                rows.push(DisplayRow::plain(
+                    Some(line_idx),
+                    RowKind::ThoughtBody,
+                    format!("  {wrapped}"),
+                ));
+            }
         }
     }
 }
@@ -225,6 +296,7 @@ fn tool_call_rows(rows: &mut Vec<DisplayRow>, line_idx: usize, line: &Line, widt
         title,
         status,
         params,
+        content,
         collapsed,
         ..
     } = line
@@ -232,12 +304,13 @@ fn tool_call_rows(rows: &mut Vec<DisplayRow>, line_idx: usize, line: &Line, widt
         unreachable!("tool_call_rows called with a non-tool-call line");
     };
     let chevron = if *collapsed { "▸" } else { "▾" };
-    rows.push(DisplayRow {
-        line_idx: Some(line_idx),
-        kind: RowKind::ToolCallHeader,
-        text: format!("{chevron} {} {}", tool_icon(kind), tool_label(name, title)),
-        status: Some(status.clone()),
-    });
+    let mut header = DisplayRow::plain(
+        Some(line_idx),
+        RowKind::ToolCallHeader,
+        format!("{chevron} {} {}", tool_icon(kind), tool_label(name, title)),
+    );
+    header.status = Some(status.clone());
+    rows.push(header);
     if !collapsed {
         let body_width = width.saturating_sub(2).max(1);
         // Status, then the tool name when the header already shows the title
@@ -260,15 +333,196 @@ fn tool_call_rows(rows: &mut Vec<DisplayRow>, line_idx: usize, line: &Line, widt
         }
         for text in body {
             for wrapped in wrap_text(&text, body_width) {
-                rows.push(DisplayRow {
-                    line_idx: Some(line_idx),
-                    kind: RowKind::ToolCallBody,
-                    text: format!("  {wrapped}"),
-                    status: None,
-                });
+                rows.push(DisplayRow::plain(
+                    Some(line_idx),
+                    RowKind::ToolCallBody,
+                    format!("  {wrapped}"),
+                ));
+            }
+        }
+        push_tool_content_rows(rows, line_idx, content, body_width);
+    }
+}
+
+/// Unchanged lines kept around each diff hunk when rendering a tool-call diff.
+const DIFF_CONTEXT_LINES: usize = 3;
+/// Cap on the number of changed (`-`/`+`) rows rendered per diff block; the
+/// remainder collapses into a single truncation notice.
+const MAX_DIFF_ROWS: usize = 400;
+/// Diff timeout for pathological inputs (huge files): the algorithm gives up
+/// and approximates instead of stalling the per-frame render loop.
+const DIFF_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Pushes the indented rows of a tool call's produced content: text output
+/// (one `output:` label, then the text lines) and diffs (`path` header, then
+/// a line-level diff: red `-` / green `+` changed lines with context).
+fn push_tool_content_rows(
+    rows: &mut Vec<DisplayRow>,
+    line_idx: usize,
+    content: &[ToolContent],
+    body_width: usize,
+) {
+    for block in content {
+        match block {
+            ToolContent::Text { text } => {
+                for (i, text_line) in text.lines().enumerate() {
+                    let label = if i == 0 {
+                        format!("output: {text_line}")
+                    } else {
+                        text_line.to_string()
+                    };
+                    for wrapped in wrap_text(&label, body_width) {
+                        rows.push(DisplayRow::plain(
+                            Some(line_idx),
+                            RowKind::ToolCallBody,
+                            format!("  {wrapped}"),
+                        ));
+                    }
+                }
+            }
+            ToolContent::Diff {
+                path,
+                old_text,
+                new_text,
+            } => {
+                for wrapped in wrap_text(&format!("diff: {path}"), body_width) {
+                    rows.push(DisplayRow::plain(
+                        Some(line_idx),
+                        RowKind::ToolCallBody,
+                        format!("  {wrapped}"),
+                    ));
+                }
+                push_diff_rows(
+                    rows,
+                    line_idx,
+                    old_text.as_deref().unwrap_or(""),
+                    new_text,
+                    body_width,
+                );
             }
         }
     }
+}
+
+/// Renders a line-level diff of `old`/`new` as indented rows: changed lines
+/// as red `-` / green `+` rows, up to [`DIFF_CONTEXT_LINES`] unchanged lines
+/// around each hunk, a `...` row between distant hunks, and a truncation
+/// notice once [`MAX_DIFF_ROWS`] changed rows have been emitted. `old` is the
+/// empty string for new files (ACP `oldText: null`), so everything renders
+/// as `+` lines.
+fn push_diff_rows(
+    rows: &mut Vec<DisplayRow>,
+    line_idx: usize,
+    old: &str,
+    new: &str,
+    body_width: usize,
+) {
+    let diff = TextDiff::configure()
+        .timeout(DIFF_TIMEOUT)
+        .diff_lines(old, new);
+    let changes: Vec<(ChangeTag, &str)> = diff
+        .iter_all_changes()
+        .map(|c| (c.tag(), strip_line_end(c.value())))
+        .collect();
+    // Indices of the changed entries. A run of more than
+    // 2 * DIFF_CONTEXT_LINES unchanged entries between two changes splits
+    // them into separate hunks (the context windows would not overlap);
+    // shorter runs fold into the surrounding hunk.
+    let changed: Vec<usize> = changes
+        .iter()
+        .enumerate()
+        .filter(|(_, (tag, _))| *tag != ChangeTag::Equal)
+        .map(|(i, _)| i)
+        .collect();
+    if changed.is_empty() {
+        return;
+    }
+    let mut emitted = 0usize;
+    let mut start = 0;
+    let mut first_hunk = true;
+    while start < changed.len() {
+        let mut end = start;
+        while end + 1 < changed.len()
+            && changed[end + 1] - changed[end] - 1 <= 2 * DIFF_CONTEXT_LINES
+        {
+            end += 1;
+        }
+        if !first_hunk {
+            rows.push(DisplayRow::plain(
+                Some(line_idx),
+                RowKind::ToolCallBody,
+                "  ...".to_string(),
+            ));
+        }
+        first_hunk = false;
+        let from = changed[start].saturating_sub(DIFF_CONTEXT_LINES);
+        let to = (changed[end] + 1 + DIFF_CONTEXT_LINES).min(changes.len());
+        for &(tag, text) in changes.iter().take(to).skip(from) {
+            if emitted >= MAX_DIFF_ROWS {
+                let remaining = changed.len() - emitted;
+                rows.push(DisplayRow::plain(
+                    Some(line_idx),
+                    RowKind::ToolCallBody,
+                    format!("  ... {remaining} more changed lines - diff truncated"),
+                ));
+                return;
+            }
+            match tag {
+                ChangeTag::Equal => {
+                    push_diff_line(rows, line_idx, body_width, "", text, RowKind::ToolCallBody)
+                }
+                ChangeTag::Delete => {
+                    emitted += 1;
+                    push_diff_line(
+                        rows,
+                        line_idx,
+                        body_width,
+                        "- ",
+                        text,
+                        RowKind::ToolCallDiffRemove,
+                    );
+                }
+                ChangeTag::Insert => {
+                    emitted += 1;
+                    push_diff_line(
+                        rows,
+                        line_idx,
+                        body_width,
+                        "+ ",
+                        text,
+                        RowKind::ToolCallDiffAdd,
+                    );
+                }
+            }
+        }
+        start = end + 1;
+    }
+}
+
+/// Pushes one diff row: the `prefix` (`"- "`, `"+ "` or `""` for context)
+/// and the line text, wrapped like the other body rows.
+fn push_diff_line(
+    rows: &mut Vec<DisplayRow>,
+    line_idx: usize,
+    body_width: usize,
+    prefix: &str,
+    text: &str,
+    kind: RowKind,
+) {
+    for wrapped in wrap_text(&format!("{prefix}{text}"), body_width) {
+        rows.push(DisplayRow::plain(
+            Some(line_idx),
+            kind,
+            format!("  {wrapped}"),
+        ));
+    }
+}
+
+/// Strips the line terminator `similar` keeps on each change value (line
+/// diffs preserve the original `\n` / `\r\n`).
+fn strip_line_end(line: &str) -> &str {
+    let without_lf = line.strip_suffix('\n').unwrap_or(line);
+    without_lf.strip_suffix('\r').unwrap_or(without_lf)
 }
 
 /// The scrollable, bounded message viewport.
@@ -279,6 +533,9 @@ pub struct Viewport {
     scroll: usize,
     /// Maximum number of logical lines kept (oldest are dropped).
     limit: usize,
+    /// Whether assistant lines render through the Markdown layout (`Ctrl+G`
+    /// toggles this; raw mode shows the agent's verbatim text).
+    markdown: bool,
 }
 
 impl Default for Viewport {
@@ -293,7 +550,18 @@ impl Viewport {
             lines: Vec::new(),
             scroll: 0,
             limit: limit.max(1),
+            markdown: true,
         }
+    }
+
+    /// Sets whether assistant lines render as Markdown.
+    pub fn set_markdown(&mut self, markdown: bool) {
+        self.markdown = markdown;
+    }
+
+    /// Whether assistant lines render as Markdown.
+    pub fn markdown_enabled(&self) -> bool {
+        self.markdown
     }
 
     /// Append a line. The viewport stays pinned (scroll = 0) when already
@@ -344,6 +612,13 @@ impl Viewport {
         self.scroll = 0;
     }
 
+    /// Clamps the scroll offset to the current row count (after content
+    /// changes that shift row counts, e.g. toggling Markdown rendering).
+    pub fn clamp_scroll(&mut self, width: usize) {
+        let total = self.row_count(width);
+        self.scroll = self.scroll.min(total.saturating_sub(1));
+    }
+
     /// Scroll so the oldest line is visible (bottom of the buffer).
     pub fn scroll_to_top(&mut self, width: usize) {
         let total = self.row_count(width);
@@ -374,16 +649,22 @@ impl Viewport {
         let mut rows = Vec::new();
         for (i, line) in self.lines.iter().enumerate() {
             if i > 0 {
-                rows.push(DisplayRow {
-                    line_idx: None,
-                    kind: RowKind::Separator,
-                    text: String::new(),
-                    status: None,
-                });
+                rows.push(DisplayRow::plain(None, RowKind::Separator, String::new()));
             }
             match line {
                 Line::Assistant { text } => {
-                    body_rows(&mut rows, i, RowKind::Assistant, text, wrap_width);
+                    if self.markdown {
+                        for spans in super::markdown::layout(text, wrap_width) {
+                            rows.push(DisplayRow {
+                                line_idx: Some(i),
+                                kind: RowKind::Assistant,
+                                spans,
+                                status: None,
+                            });
+                        }
+                    } else {
+                        body_rows(&mut rows, i, RowKind::Assistant, text, wrap_width);
+                    }
                 }
                 Line::User { text } => body_rows(&mut rows, i, RowKind::User, text, wrap_width),
                 Line::System { text, error } => {
@@ -394,7 +675,9 @@ impl Viewport {
                     };
                     body_rows(&mut rows, i, kind, text, wrap_width);
                 }
-                Line::Thought { .. } => thought_rows(&mut rows, i, line, wrap_width, live_ms),
+                Line::Thought { .. } => {
+                    thought_rows(&mut rows, i, line, wrap_width, live_ms, self.markdown)
+                }
                 Line::ToolCall { .. } => tool_call_rows(&mut rows, i, line, wrap_width),
             }
         }
@@ -419,20 +702,37 @@ impl Viewport {
         }
     }
 
+    /// Adjusts the scroll offset by the row-count change so the reading
+    /// position is preserved (only called while unpinned; clamped at the
+    /// bottom).
+    fn preserve_scroll(&mut self, old_total: usize, width: usize) {
+        let delta = self.row_count(width) as isize - old_total as isize;
+        let next = self.scroll as isize + delta;
+        self.scroll = if next <= 0 { 0 } else { next as usize };
+    }
+
     /// Flips the collapsed state of the collapsible block (thought or
-    /// tool call) at `index`, if it is one.
-    pub fn toggle_collapsed_at(&mut self, index: usize) {
+    /// tool call) at `index`, if it is one. The reading position is
+    /// preserved while unpinned.
+    pub fn toggle_collapsed_at(&mut self, index: usize, width: usize) {
+        let old_total = self.row_count(width);
+        let pinned = self.is_pinned();
         match self.lines.get_mut(index) {
             Some(Line::Thought { collapsed, .. }) | Some(Line::ToolCall { collapsed, .. }) => {
                 *collapsed = !*collapsed;
             }
-            _ => {}
+            _ => return,
+        }
+        if !pinned {
+            self.preserve_scroll(old_total, width);
         }
     }
 
-    /// Updates the tool-call line with `tool_call_id` in place (title, status
-    /// and optionally params), preserving the reading position. `params:
-    /// Some(..)` replaces the stored parameters; `None` leaves them unchanged.
+    /// Updates the tool-call line with `tool_call_id` in place (title, status,
+    /// optionally params and content), preserving the reading position.
+    /// `params: Some(..)` replaces the stored parameters; `None` leaves them
+    /// unchanged. `content: Some(..)` replaces the stored content (an update's
+    /// content blocks replace the whole array); `None` leaves it unchanged.
     /// Returns `false` when no such line exists (the caller should push a new
     /// one).
     pub fn update_tool_call(
@@ -441,6 +741,7 @@ impl Viewport {
         title: Option<&str>,
         status: &str,
         params: Option<String>,
+        content: Option<Vec<ToolContent>>,
         width: usize,
     ) -> bool {
         let Some(index) = self
@@ -456,6 +757,7 @@ impl Viewport {
             title: title_slot,
             status: status_slot,
             params: params_slot,
+            content: content_slot,
             ..
         }) = self.lines.get_mut(index)
         {
@@ -468,6 +770,9 @@ impl Viewport {
             if let Some(params) = params {
                 *params_slot = Some(params);
             }
+            if let Some(content) = content {
+                *content_slot = content;
+            }
         }
         if !pinned {
             let new_total = self.row_count(width);
@@ -478,8 +783,11 @@ impl Viewport {
         true
     }
 
-    /// Sets every thought block to the given collapsed state.
-    pub fn set_all_thoughts_collapsed(&mut self, collapsed: bool) {
+    /// Sets every thought block to the given collapsed state. The reading
+    /// position is preserved while unpinned.
+    pub fn set_all_thoughts_collapsed(&mut self, collapsed: bool, width: usize) {
+        let old_total = self.row_count(width);
+        let pinned = self.is_pinned();
         for line in self.lines.iter_mut() {
             if let Line::Thought {
                 collapsed: slot, ..
@@ -487,6 +795,9 @@ impl Viewport {
             {
                 *slot = collapsed;
             }
+        }
+        if !pinned {
+            self.preserve_scroll(old_total, width);
         }
     }
 
@@ -736,9 +1047,9 @@ mod tests {
         let rows = vp.display_rows(80, None);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, RowKind::ThoughtHeader);
-        assert!(rows[0].text.contains("▸"));
-        assert!(rows[0].text.contains("Thinking"));
-        assert!(rows[0].text.contains("(1s)"));
+        assert!(rows[0].text().contains("▸"));
+        assert!(rows[0].text().contains("Thinking"));
+        assert!(rows[0].text().contains("(1s)"));
     }
 
     #[test]
@@ -755,9 +1066,118 @@ mod tests {
         let rows = vp.display_rows(80, None);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].kind, RowKind::ThoughtHeader);
-        assert_eq!(rows[0].text, "▾ Thinking");
+        assert_eq!(rows[0].text(), "▾ Thinking");
         assert_eq!(rows[1].kind, RowKind::ThoughtBody);
-        assert_eq!(rows[1].text, "  deep thoughts");
+        assert_eq!(rows[1].text(), "  deep thoughts");
+    }
+
+    #[test]
+    fn thought_markdown_renders_styled_spans() {
+        let mut vp = Viewport::new(50);
+        vp.push(
+            Line::Thought {
+                text: "**bold** thought".to_string(),
+                collapsed: false,
+                duration_ms: None,
+            },
+            80,
+        );
+        let rows = vp.display_rows(80, None);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].kind, RowKind::ThoughtBody);
+        assert_eq!(rows[1].text(), "  bold thought");
+        assert!(rows[1].spans.iter().any(|s| s.style.bold));
+    }
+
+    #[test]
+    fn raw_mode_thought_body_stays_verbatim() {
+        let mut vp = Viewport::new(50);
+        vp.set_markdown(false);
+        vp.push(
+            Line::Thought {
+                text: "**bold** thought".to_string(),
+                collapsed: false,
+                duration_ms: None,
+            },
+            80,
+        );
+        let rows = vp.display_rows(80, None);
+        assert_eq!(rows[1].text(), "  **bold** thought");
+        assert!(rows[1].spans.iter().all(|s| !s.style.bold));
+    }
+
+    #[test]
+    fn collapsing_a_thought_preserves_the_reading_position() {
+        let mut vp = Viewport::new(50);
+        vp.push(
+            Line::User {
+                text: "hello".to_string(),
+            },
+            80,
+        );
+        vp.push(
+            Line::Thought {
+                text: "deep ".repeat(40),
+                collapsed: false,
+                duration_ms: Some(1000),
+            },
+            80,
+        );
+        vp.scroll_up(4);
+        let scroll_before = vp.scroll_offset();
+        let rows_before = vp.row_count(80);
+        vp.toggle_collapsed_at(1, 80);
+        let rows_after = vp.row_count(80);
+        assert!(rows_after < rows_before);
+        assert_eq!(
+            vp.scroll_offset(),
+            scroll_before.saturating_sub(rows_before - rows_after)
+        );
+    }
+
+    #[test]
+    fn expanding_a_thought_preserves_the_reading_position() {
+        let mut vp = Viewport::new(50);
+        vp.push(
+            Line::User {
+                text: "hello".to_string(),
+            },
+            80,
+        );
+        vp.push(
+            Line::Thought {
+                text: "deep ".repeat(40),
+                collapsed: true,
+                duration_ms: Some(1000),
+            },
+            80,
+        );
+        vp.scroll_up(1);
+        let scroll_before = vp.scroll_offset();
+        let rows_before = vp.row_count(80);
+        vp.toggle_collapsed_at(1, 80);
+        let rows_after = vp.row_count(80);
+        assert!(rows_after > rows_before);
+        assert_eq!(
+            vp.scroll_offset(),
+            scroll_before + (rows_after - rows_before)
+        );
+    }
+
+    #[test]
+    fn toggle_stays_pinned_when_pinned() {
+        let mut vp = Viewport::new(50);
+        vp.push(
+            Line::Thought {
+                text: "deep ".repeat(40),
+                collapsed: false,
+                duration_ms: None,
+            },
+            80,
+        );
+        assert!(vp.is_pinned());
+        vp.toggle_collapsed_at(0, 80);
+        assert!(vp.is_pinned());
     }
 
     #[test]
@@ -772,7 +1192,44 @@ mod tests {
             80,
         );
         let rows = vp.display_rows(80, Some(4200));
-        assert!(rows[0].text.contains("(4s)"));
+        assert!(rows[0].text().contains("(4s)"));
+    }
+
+    #[test]
+    fn long_thought_duration_shows_minutes_and_seconds() {
+        let mut vp = Viewport::new(50);
+        vp.push(
+            Line::Thought {
+                text: "hm".to_string(),
+                collapsed: true,
+                duration_ms: Some(72_000),
+            },
+            80,
+        );
+        let rows = vp.display_rows(80, None);
+        assert!(rows[0].text().contains("(1 minute 12 seconds)"));
+
+        vp.push(
+            Line::Thought {
+                text: "hm".to_string(),
+                collapsed: true,
+                duration_ms: Some(120_000),
+            },
+            80,
+        );
+        let rows = vp.display_rows(80, None);
+        assert!(rows.last().unwrap().text().contains("(2 minutes)"));
+
+        vp.push(
+            Line::Thought {
+                text: "hm".to_string(),
+                collapsed: true,
+                duration_ms: Some(61_000),
+            },
+            80,
+        );
+        let rows = vp.display_rows(80, None);
+        assert!(rows.last().unwrap().text().contains("(1 minute 1 second)"));
     }
 
     #[test]
@@ -787,7 +1244,7 @@ mod tests {
             80,
         );
         let rows = vp.display_rows(80, None);
-        assert!(rows[0].text.contains("(<1s)"));
+        assert!(rows[0].text().contains("(<1s)"));
     }
 
     #[test]
@@ -830,7 +1287,7 @@ mod tests {
             },
             80,
         );
-        vp.toggle_collapsed_at(0);
+        vp.toggle_collapsed_at(0, 80);
         assert!(matches!(
             &vp.lines()[0],
             Line::Thought {
@@ -845,7 +1302,7 @@ mod tests {
                 ..
             }
         ));
-        vp.set_all_thoughts_collapsed(false);
+        vp.set_all_thoughts_collapsed(false, 80);
         assert!(matches!(
             &vp.lines()[0],
             Line::Thought {
@@ -877,6 +1334,7 @@ mod tests {
             title: title.to_string(),
             status: status.to_string(),
             params: None,
+            content: Vec::new(),
             collapsed,
         }
     }
@@ -892,9 +1350,9 @@ mod tests {
         );
         let rows = vp.display_rows(80, None);
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].text, "FOO");
-        assert_eq!(rows[1].text, "");
-        assert_eq!(rows[2].text, "BAR");
+        assert_eq!(rows[0].text(), "FOO");
+        assert_eq!(rows[1].text(), "");
+        assert_eq!(rows[2].text(), "BAR");
     }
 
     #[test]
@@ -908,7 +1366,7 @@ mod tests {
         );
         let rows = vp.display_rows(80, None);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].text, "hello");
+        assert_eq!(rows[0].text(), "hello");
     }
 
     #[test]
@@ -930,11 +1388,11 @@ mod tests {
         assert_eq!(rows[0].kind, RowKind::ToolCallHeader);
         // Kind icon + the agent's title text.
         assert!(
-            rows[0].text.contains('🔍'),
+            rows[0].text().contains('🔍'),
             "missing icon: {}",
-            rows[0].text
+            rows[0].text()
         );
-        assert!(rows[0].text.contains("Searching for X"));
+        assert!(rows[0].text().contains("Searching for X"));
         assert_eq!(rows[0].status.as_deref(), Some("in_progress"));
     }
 
@@ -946,12 +1404,12 @@ mod tests {
             80,
         );
         let rows = vp.display_rows(80, None);
-        assert!(rows[0].text.contains("read_file"));
+        assert!(rows[0].text().contains("read_file"));
 
         vp.push(tool_call("c2", "other", "", "", "completed", true), 80);
         let rows = vp.display_rows(80, None);
         // The last row is the second tool call's header.
-        assert!(rows.last().unwrap().text.contains("tool call"));
+        assert!(rows.last().unwrap().text().contains("tool call"));
     }
 
     #[test]
@@ -965,9 +1423,9 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].kind, RowKind::ToolCallHeader);
         assert_eq!(rows[1].kind, RowKind::ToolCallBody);
-        assert_eq!(rows[1].text, "  status: completed");
+        assert_eq!(rows[1].text(), "  status: completed");
         assert_eq!(rows[2].kind, RowKind::ToolCallBody);
-        assert_eq!(rows[2].text, "  tool: run_command");
+        assert_eq!(rows[2].text(), "  tool: run_command");
     }
 
     #[test]
@@ -980,7 +1438,7 @@ mod tests {
         let rows = vp.display_rows(80, None);
         // Header + status only (no name to repeat).
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1].text, "  status: completed");
+        assert_eq!(rows[1].text(), "  status: completed");
     }
 
     #[test]
@@ -999,10 +1457,10 @@ mod tests {
         }
         vp.push(call, 80);
         let rows = vp.display_rows(80, None);
-        let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
-        assert!(texts.contains(&"  status: completed"));
-        assert!(texts.contains(&"  params: path: foo.txt"));
-        assert!(texts.contains(&"  limit: 100"));
+        let texts: Vec<String> = rows.iter().map(|r| r.text()).collect();
+        assert!(texts.contains(&"  status: completed".to_string()));
+        assert!(texts.contains(&"  params: path: foo.txt".to_string()));
+        assert!(texts.contains(&"  limit: 100".to_string()));
     }
 
     #[test]
@@ -1038,6 +1496,7 @@ mod tests {
             Some("ls -la"),
             "completed",
             Some("command: ls -la".to_string()),
+            None,
             80
         ));
         assert!(matches!(
@@ -1049,14 +1508,160 @@ mod tests {
                 ..
             } if title == "ls -la" && status == "completed" && p == "command: ls -la"
         ));
-        // Passing None leaves params unchanged.
-        assert!(vp.update_tool_call("c1", None, "failed", None, 80));
+        // Passing None leaves params and content unchanged.
+        assert!(vp.update_tool_call("c1", None, "failed", None, None, 80));
         assert!(matches!(
             &vp.lines()[0],
-            Line::ToolCall { params: Some(p), .. } if p == "command: ls -la"
+            Line::ToolCall {
+                params: Some(p),
+                content,
+                ..
+            } if p == "command: ls -la" && content.is_empty()
         ));
         // Unknown id reports false.
-        assert!(!vp.update_tool_call("nope", None, "completed", None, 80));
+        assert!(!vp.update_tool_call("nope", None, "completed", None, None, 80));
+    }
+
+    #[test]
+    fn update_tool_call_replaces_content() {
+        let mut vp = Viewport::new(50);
+        let mut call = tool_call(
+            "c1",
+            "edit",
+            "write_file",
+            "Writing f.txt",
+            "in_progress",
+            true,
+        );
+        if let Line::ToolCall { content, .. } = &mut call {
+            *content = vec![ToolContent::Text {
+                text: "old".to_string(),
+            }];
+        }
+        vp.push(call, 80);
+        let new_content = vec![ToolContent::Diff {
+            path: "f.txt".to_string(),
+            old_text: None,
+            new_text: "new".to_string(),
+        }];
+        assert!(vp.update_tool_call("c1", None, "completed", None, Some(new_content.clone()), 80));
+        assert!(matches!(
+            &vp.lines()[0],
+            Line::ToolCall { content, .. } if *content == new_content
+        ));
+    }
+
+    #[test]
+    fn expanded_tool_call_renders_content_diff_and_output() {
+        let mut vp = Viewport::new(50);
+        let mut call = tool_call(
+            "c1",
+            "edit",
+            "write_file",
+            "Writing f.txt",
+            "completed",
+            false,
+        );
+        if let Line::ToolCall { content, .. } = &mut call {
+            *content = vec![
+                ToolContent::Text {
+                    text: "first line\nsecond".to_string(),
+                },
+                ToolContent::Diff {
+                    path: "f.txt".to_string(),
+                    old_text: Some("before".to_string()),
+                    new_text: "after".to_string(),
+                },
+            ];
+        }
+        vp.push(call, 80);
+        let rows = vp.display_rows(80, None);
+        let texts: Vec<String> = rows.iter().map(|r| r.text()).collect();
+        assert!(texts.contains(&"  output: first line".to_string()));
+        assert!(texts.contains(&"  second".to_string()));
+        assert!(texts.contains(&"  diff: f.txt".to_string()));
+        // The diff lines carry the remove/add row kinds.
+        assert!(
+            rows.iter()
+                .any(|r| r.text() == "  - before" && r.kind == RowKind::ToolCallDiffRemove)
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.text() == "  + after" && r.kind == RowKind::ToolCallDiffAdd)
+        );
+    }
+
+    /// Pushes a viewport with one expanded tool call whose content is a
+    /// single diff block, and returns the rendered rows.
+    fn diff_rows(old: Option<String>, new: String) -> Vec<DisplayRow> {
+        let mut vp = Viewport::new(50);
+        let mut call = tool_call(
+            "c1",
+            "edit",
+            "write_file",
+            "Writing f.txt",
+            "completed",
+            false,
+        );
+        if let Line::ToolCall { content, .. } = &mut call {
+            *content = vec![ToolContent::Diff {
+                path: "f.txt".to_string(),
+                old_text: old,
+                new_text: new,
+            }];
+        }
+        vp.push(call, 80);
+        vp.display_rows(80, None)
+    }
+
+    #[test]
+    fn diff_renders_hunks_with_context_and_separators() {
+        let old: String = (1..=12).map(|i| format!("line {i}\n")).collect();
+        let new = old
+            .replace("line 2\n", "line TWO\n")
+            .replace("line 10\n", "line TEN\n");
+        let rows = diff_rows(Some(old), new);
+        let texts: Vec<String> = rows.iter().map(|r| r.text()).collect();
+        // Changed lines render with their prefixes.
+        assert!(texts.contains(&"  - line 2".to_string()));
+        assert!(texts.contains(&"  + line TWO".to_string()));
+        assert!(texts.contains(&"  - line 10".to_string()));
+        assert!(texts.contains(&"  + line TEN".to_string()));
+        // Context lines around each hunk are present ...
+        assert!(texts.contains(&"  line 1".to_string()));
+        assert!(texts.contains(&"  line 5".to_string()));
+        assert!(texts.contains(&"  line 12".to_string()));
+        // ... but the untouched gap between the two hunks is not, and the
+        // gap is marked.
+        assert!(!texts.contains(&"  line 6".to_string()));
+        assert!(texts.contains(&"  ...".to_string()));
+    }
+
+    #[test]
+    fn diff_truncates_beyond_the_row_cap() {
+        let old: String = (0..500).map(|i| format!("a{i}\n")).collect();
+        let new: String = (0..500).map(|i| format!("b{i}\n")).collect();
+        let rows = diff_rows(Some(old), new);
+        let changed = rows
+            .iter()
+            .filter(|r| r.kind == RowKind::ToolCallDiffRemove || r.kind == RowKind::ToolCallDiffAdd)
+            .count();
+        assert_eq!(changed, MAX_DIFF_ROWS);
+        let texts: Vec<String> = rows.iter().map(|r| r.text()).collect();
+        assert!(texts.iter().any(|t| t.contains("more changed lines")));
+    }
+
+    #[test]
+    fn diff_of_a_new_file_is_all_additions() {
+        // `oldText: null` (new file): everything renders as `+` lines.
+        let rows = diff_rows(None, "x\ny\n".to_string());
+        assert!(rows.iter().all(|r| r.kind != RowKind::ToolCallDiffRemove));
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.kind == RowKind::ToolCallDiffAdd)
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -1066,7 +1671,7 @@ mod tests {
             tool_call("c1", "read", "read_file", "Reading", "completed", true),
             80,
         );
-        vp.toggle_collapsed_at(0);
+        vp.toggle_collapsed_at(0, 80);
         assert!(matches!(
             &vp.lines()[0],
             Line::ToolCall {
@@ -1081,7 +1686,7 @@ mod tests {
             },
             80,
         );
-        vp.toggle_collapsed_at(1);
+        vp.toggle_collapsed_at(1, 80);
         assert!(matches!(&vp.lines()[1], Line::Assistant { .. }));
     }
 
@@ -1090,5 +1695,69 @@ mod tests {
         let mut vp = Viewport::new(50);
         vp.push(tool_call("c1", "other", "", "", "in_progress", true), 80);
         assert_eq!(vp.lines().len(), 1);
+    }
+
+    #[test]
+    fn markdown_mode_renders_assistant_styled_spans() {
+        let mut vp = Viewport::new(50);
+        vp.push(
+            Line::Assistant {
+                text: "# Title\n\n**bold** text".to_string(),
+            },
+            80,
+        );
+        let rows = vp.display_rows(80, None);
+        // Heading row (markers stripped) + blank + bold paragraph row.
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].text(), "Title");
+        assert!(rows[0].spans.iter().any(|s| s.style.heading_level == 1));
+        assert_eq!(rows[1].text(), "");
+        assert_eq!(rows[2].text(), "bold text");
+        assert!(rows[2].spans.iter().any(|s| s.style.bold));
+    }
+
+    #[test]
+    fn raw_mode_renders_assistant_verbatim() {
+        let mut vp = Viewport::new(50);
+        vp.set_markdown(false);
+        vp.push(
+            Line::Assistant {
+                text: "# Title\n\n**bold** text".to_string(),
+            },
+            80,
+        );
+        let rows = vp.display_rows(80, None);
+        assert_eq!(rows[0].text(), "# Title");
+        assert_eq!(rows[2].text(), "**bold** text");
+        // All rows are plain single spans in raw mode.
+        assert!(rows.iter().all(|r| r.spans.len() <= 1));
+    }
+
+    #[test]
+    fn raw_mode_leaves_other_kinds_untouched() {
+        let mut vp = Viewport::new(50);
+        vp.set_markdown(false);
+        vp.push(
+            Line::User {
+                text: "**hi**".to_string(),
+            },
+            80,
+        );
+        let rows = vp.display_rows(80, None);
+        assert_eq!(rows[0].text(), "**hi**");
+    }
+
+    #[test]
+    fn clamp_scroll_keeps_offset_within_rows() {
+        let mut vp = Viewport::new(50);
+        vp.push(
+            Line::Assistant {
+                text: "x".to_string(),
+            },
+            80,
+        );
+        vp.scroll_up(100);
+        vp.clamp_scroll(80);
+        assert!(vp.scroll_offset() < vp.row_count(80));
     }
 }

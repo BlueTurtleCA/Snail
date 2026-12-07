@@ -15,7 +15,7 @@ use ratatui::Terminal;
 use ratatui::prelude::CrosstermBackend;
 use tokio::task::JoinHandle;
 
-use crate::acp::{AcpClient, PromptEvent, PromptStream};
+use crate::acp::{AcpClient, PromptEvent, PromptStream, SteeringOutcome};
 use crate::config::Config;
 use crate::sessions::{ResumeTarget, SessionEntry, SessionLog, age_label, now_ms, resolve_resume};
 
@@ -252,6 +252,14 @@ pub async fn run_tui(
         // waiting for the next interval tick.
         if was_turning && !app.turning {
             git_ticker.force = true;
+            // Auto-deliver the next queued message when the turn completed
+            // normally. A cancelled or failed turn keeps the queue (the user
+            // sends or clears it manually; see `App::take_queued_after_turn`).
+            if let Some(text) = app.take_queued_after_turn() {
+                if dispatch_prompt(client, app, &mut stream, session_log, text, false).await? {
+                    quit = true;
+                }
+            }
         }
 
         // Pace frames.
@@ -409,6 +417,16 @@ async fn handle_key(
         KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
             app.input.insert_newline();
         }
+        // Steering (Ctrl+Enter): while a turn is in flight and the agent
+        // advertises the steering extension, deliver the buffer to the
+        // running turn. Otherwise it falls back to the Enter behavior (queue
+        // while working, submit when idle).
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if app.turning && app.steering_supported {
+                return steer_buffer(client, app, stream, session_log).await;
+            }
+            return handle_submit(client, app, stream, session_log).await;
+        }
         // Submit (single Enter).
         KeyCode::Enter => {
             return handle_submit(client, app, stream, session_log).await;
@@ -431,6 +449,21 @@ async fn handle_key(
         // blue input border and the tool sandbox all follow the buffer).
         KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.toggle_plan_prefix();
+        }
+        // Raw/rendered Markdown toggle (viewport-wide; [raw] in the status bar).
+        KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.toggle_raw_markdown();
+        }
+        // Clear the queued messages (Ctrl+Q).
+        KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            let cleared = app.clear_queue();
+            if cleared > 0 {
+                let plural = if cleared == 1 { "" } else { "s" };
+                app.push_line(Line::System {
+                    text: format!("cleared {cleared} queued message{plural}"),
+                    error: false,
+                });
+            }
         }
         KeyCode::End => {
             if key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -458,16 +491,124 @@ async fn handle_submit(
     stream: &mut Option<PromptStream>,
     session_log: &mut SessionLog,
 ) -> Result<bool, TuiError> {
-    // Don't start a new turn while one is in flight; the text stays in the
-    // box for the user.
-    if app.turning {
-        return Ok(false);
-    }
-
     let Some(text) = app.submit_input() else {
         return Ok(false);
     };
 
+    // A turn is in flight: queue the message instead of starting a second
+    // turn (ACP allows one prompt per session at a time). It is echoed now
+    // and sent automatically when the turn ends (see the auto-send hook in
+    // `run_tui`). Local, prompt-free commands (/help, /status, /quit) are
+    // the exception: they are handled directly so help stays reachable
+    // mid-turn instead of being queued as an ordinary prompt.
+    if app.turning {
+        if let Some(slash) = parse_slash(&text) {
+            if matches!(
+                slash,
+                crate::ui::app::SlashCommand::Help
+                    | crate::ui::app::SlashCommand::Status
+                    | crate::ui::app::SlashCommand::Quit
+            ) {
+                return handle_slash(client, stream, app, slash, session_log).await;
+            }
+        }
+        app.note_user_message(&text);
+        if app.queue_message(text) == 1 {
+            queue_hint(app);
+        }
+        return Ok(false);
+    }
+
+    dispatch_prompt(client, app, stream, session_log, text, true).await
+}
+
+/// The one-time hint shown when the first message is queued.
+fn queue_hint(app: &mut App) {
+    app.push_line(Line::System {
+        text: "queued - sent automatically when the turn ends (Ctrl+Q to clear)".to_string(),
+        error: false,
+    });
+}
+
+/// Ctrl+Enter while a turn is in flight (agent advertised steering): deliver
+/// the buffer to the running turn via the `_session/steering` extension. The
+/// message is echoed up front; the outcome decides where it lands:
+/// - [`SteeringOutcome::Injected`]: the agent folds it into the running turn.
+/// - [`SteeringOutcome::PromptRequired`] / [`SteeringOutcome::StartedNewTurn`]:
+///   the turn had already settled — [`deliver_settled`] owns it from here.
+/// - transport error: same fallback, so a steering failure never loses the
+///   message.
+async fn steer_buffer(
+    client: &AcpClient,
+    app: &mut App,
+    stream: &mut Option<PromptStream>,
+    session_log: &mut SessionLog,
+) -> Result<bool, TuiError> {
+    let Some(text) = app.submit_input() else {
+        return Ok(false);
+    };
+    // Echo up front: the message is on its way to the agent either way.
+    app.note_user_message(&text);
+    let session_id = app.session_id.clone().unwrap_or_default();
+    match client.steer_session(&session_id, &text).await {
+        Ok(SteeringOutcome::Injected) => {
+            app.push_line(Line::System {
+                text: "steered - joins the running turn".to_string(),
+                error: false,
+            });
+        }
+        Ok(SteeringOutcome::StartedNewTurn) => {
+            app.push_line(Line::System {
+                text: "the turn had already settled - re-sending it as a prompt".to_string(),
+                error: false,
+            });
+            deliver_settled(client, app, stream, session_log, text).await?;
+        }
+        Ok(SteeringOutcome::PromptRequired) => {
+            deliver_settled(client, app, stream, session_log, text).await?;
+        }
+        Err(err) => {
+            app.push_line(Line::System {
+                text: format!("steering failed ({err}) - delivering the message as a prompt"),
+                error: false,
+            });
+            deliver_settled(client, app, stream, session_log, text).await?;
+        }
+    }
+    Ok(false)
+}
+
+/// Delivers a message whose steering was declined (the agent's turn had
+/// already settled): queue it when snail still thinks a turn is in flight
+/// (the StopReason is on its way and the auto-send hook picks it up),
+/// otherwise send it as an ordinary prompt now. Never send a prompt while
+/// snail believes a turn is in flight — the agent would cancel it.
+async fn deliver_settled(
+    client: &AcpClient,
+    app: &mut App,
+    stream: &mut Option<PromptStream>,
+    session_log: &mut SessionLog,
+    text: String,
+) -> Result<bool, TuiError> {
+    if app.turning {
+        app.queue_message(text);
+        return Ok(false);
+    }
+    dispatch_prompt(client, app, stream, session_log, text, false).await
+}
+
+/// Runs a submitted prompt: the bare `/exit-plan` toggle and slash commands
+/// are handled locally; everything else starts a turn via [`start_prompt`].
+/// `echo` controls whether the user message is echoed first (queued messages
+/// were echoed when they were queued). Returns `true` if the app should quit.
+async fn dispatch_prompt(
+    client: &AcpClient,
+    app: &mut App,
+    stream: &mut Option<PromptStream>,
+    session_log: &mut SessionLog,
+    text: String,
+    echo: bool,
+) -> Result<bool, TuiError> {
     // Bare `/exit-plan` exits plan mode locally (no agent round-trip).
     if text == "/exit-plan" {
         client.tool_policy().set_plan_mode(false);
@@ -486,9 +627,25 @@ async fn handle_submit(
         }
     }
 
-    // Ordinary prompt: echo as user message, then start the turn. A prompt
-    // starting with /plan drives the client-side sandbox for this turn.
-    app.note_user_message(&text);
+    start_prompt(client, app, stream, session_log, text, echo).await
+}
+
+/// Echoes the user message (when asked), switches the plan-mode sandbox for
+/// the prompt, sends `session/prompt` and records the session in the snail-side
+/// log. A prompt starting with /plan drives the client-side sandbox for this
+/// turn. Returns `true` if the app should quit (never, currently — kept
+/// symmetric with the other handlers).
+async fn start_prompt(
+    client: &AcpClient,
+    app: &mut App,
+    stream: &mut Option<PromptStream>,
+    session_log: &mut SessionLog,
+    text: String,
+    echo: bool,
+) -> Result<bool, TuiError> {
+    if echo {
+        app.note_user_message(&text);
+    }
     app.begin_turn();
     client
         .tool_policy()

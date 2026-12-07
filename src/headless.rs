@@ -176,13 +176,21 @@ fn json_event(event: &PromptEvent) -> Option<Value> {
             }
             Some(line)
         }
-        PromptEvent::UsageUpdate { used, size, .. } => {
+        PromptEvent::UsageUpdate {
+            used, size, cost, ..
+        } => {
             let mut line = json!({ "type": "usage_update" });
             if let Some(used) = used {
                 line["used"] = json!(used);
             }
             if let Some(size) = size {
                 line["size"] = json!(size);
+            }
+            if let Some(cost) = cost {
+                line["cost"] = json!({
+                    "amount": cost.amount,
+                    "currency": cost.currency,
+                });
             }
             Some(line)
         }

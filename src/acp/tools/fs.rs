@@ -1,10 +1,11 @@
 //! `fs/read_text_file` and `fs/write_text_file` agent→client handlers.
 //!
-//! Both handlers enforce the same workspace confinement: the agent supplies a
-//! path (absolute or relative), which is resolved against the session's
-//! workspace root (recorded in [`SessionTable`] by `AcpClient::new_session`
-//! / `load_session`) and rejected if it escapes the root with
-//! `"path outside workspace"`.
+//! The agent supplies a path (absolute or relative), which is resolved
+//! against the session's workspace root (recorded in [`SessionTable`] by
+//! `AcpClient::new_session` / `load_session`). Reads are workspace-confined:
+//! a path that escapes the root is rejected with `"path outside workspace"`.
+//! Writes are not confined — agents may write outside the session root (the
+//! plan-mode policy still rejects all writes in that mode).
 //!
 //! Reads are UTF-8 text, refuse binary content (null-byte sniff) and are
 //! capped at 10 MB. Writes are atomic (temp file in the same directory +
@@ -131,7 +132,7 @@ async fn read_impl(table: &SessionTable, params: &Value) -> Result<Value, String
 
 /// Writes content to a file atomically. Returns `{}`.
 async fn write_impl(table: &SessionTable, params: &Value) -> Result<Value, String> {
-    let (_root, path) = confined_path(table, params)?;
+    let (_root, path) = resolved_path(table, params)?;
 
     let content = match params.get("content") {
         Some(Value::String(s)) => s.clone(),
@@ -219,9 +220,9 @@ fn next_temp_counter() -> u64 {
     COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Resolves the agent-supplied path against the session's workspace root and
-/// rejects anything outside the root. Returns `(root, candidate)`.
-fn confined_path(table: &SessionTable, params: &Value) -> Result<(PathBuf, PathBuf), String> {
+/// Resolves the agent-supplied path against the session's workspace root
+/// without any confinement check. Returns `(root, candidate)`.
+fn resolved_path(table: &SessionTable, params: &Value) -> Result<(PathBuf, PathBuf), String> {
     let session_id = params
         .get("sessionId")
         .and_then(|s| s.as_str())
@@ -246,6 +247,13 @@ fn confined_path(table: &SessionTable, params: &Value) -> Result<(PathBuf, PathB
     let candidate = normalize_lexical(&candidate);
     let root = normalize_lexical(&root);
 
+    Ok((root, candidate))
+}
+
+/// Resolves the agent-supplied path and rejects anything outside the session's
+/// workspace root. Returns `(root, candidate)`.
+fn confined_path(table: &SessionTable, params: &Value) -> Result<(PathBuf, PathBuf), String> {
+    let (root, candidate) = resolved_path(table, params)?;
     if !path_within(&root, &candidate) {
         return Err("path outside workspace".to_string());
     }

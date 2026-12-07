@@ -55,7 +55,8 @@ const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_KILL_GRACE: Duration = Duration::from_secs(30);
 
 /// How long the capture task waits for the pipe readers to drain after the
-/// child exited (bounded, so a grandchild holding a pipe cannot wedge us).
+/// exit was recorded (bounded, so a grandchild holding a pipe cannot wedge
+/// the capture task; the readers keep draining in the background regardless).
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The `terminal/create` result: a string id recorded in the registry.
@@ -428,8 +429,10 @@ async fn create_impl(
     Ok(json!({ "terminalId": terminal_id }))
 }
 
-/// Waits on the child and records the exit status. The kill instruction
-/// (via oneshot) replaces the natural wait — the child is killed, then reaped.
+/// Waits on the child and records the exit status (immediately — the drain
+/// wait below must not delay the record past a waiter's grace period). The
+/// kill instruction (via oneshot) replaces the natural wait — the child is
+/// killed, then reaped.
 async fn capture_and_wait(
     mut child: Child,
     entry: Arc<TerminalEntry>,
@@ -462,10 +465,9 @@ async fn capture_and_wait(
         }
     };
 
-    // Let the readers drain what is already in the pipe, then record the exit.
-    let _ = tokio::time::timeout(DRAIN_TIMEOUT, stdout_task).await;
-    let _ = tokio::time::timeout(DRAIN_TIMEOUT, stderr_task).await;
-
+    // Record the exit as soon as it is known: after a kill, a surviving
+    // grandchild can hold the pipes open, and the drain wait below must not
+    // delay the exit record past wait_for_exit's grace period.
     let exit = match status {
         Ok(status) => exit_from_status(status),
         Err(_) => ExitInfo {
@@ -474,6 +476,12 @@ async fn capture_and_wait(
         },
     };
     *entry.exit.lock().expect("exit lock") = Some(exit);
+
+    // Best-effort flush of the pipes (bounded: a grandchild holding a pipe
+    // open cannot wedge the capture task — the readers keep draining in the
+    // background until EOF regardless).
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, stdout_task).await;
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, stderr_task).await;
 }
 
 /// Drains a pipe into the shared buffer until EOF.
