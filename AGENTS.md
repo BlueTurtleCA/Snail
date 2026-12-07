@@ -25,8 +25,8 @@ Development notes for Snail. Everything below is the exact, CI-enforced workflow
   - `src/acp/tools/terminal.rs` — `terminal/create|output|wait_for_exit|kill|release` (rolling output buffer, session-scoped registry).
 - `src/config.rs` — resolved configuration: CLI flags > env vars (SNAIL_ACP_SERVER_COMMAND, SNAIL_WORKSPACE, SNAIL_CONFIG) > ~/.snail/config.toml > defaults ([server], [session], [ui], [jobs]).
 - `src/headless.rs` — --print / --json headless one-shot modes (stdout purity, NDJSON events, exit codes).
-- `src/mcp/` — the MCP server offered to agents via `session/new`'s `mcpServers`
-  (see `Plans/mcp-prompt-server.md`): `server.rs` (line-delimited JSON-RPC over
+- `src/mcp/` — the MCP server offered to agents via `session/new`'s `mcpServers`:
+  `server.rs` (line-delimited JSON-RPC over
   loopback TCP + the endpoint listener), `tools.rs` (the `user_prompt` /
   `multiple_choice` tools and the prompt hub), `bridge.rs` (the stdio↔TCP
   tunnel the agent launches).
