@@ -25,3 +25,6 @@ rustc-ice-*.txt
 
 # Agent scratch space (web-fetch caches, downloaded fixtures)
 .terrapin/
+
+# macOS
+.DS_Store
