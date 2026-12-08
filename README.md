@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/snail.jpg" width="256" alt="Snail">
+</p>
+
 # Snail
 
 Snail is an ACP client written in Rust — BYOA like Terrapin, but to the terminal.
