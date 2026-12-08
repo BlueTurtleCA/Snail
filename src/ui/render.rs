@@ -406,10 +406,10 @@ pub fn collapsible_header_at(
     }
     let view = viewport_frame(app, viewport_area);
     // A click on the sticky header row collapses the block it belongs to.
-    if let Some(sticky) = &view.sticky
-        && row == viewport_area.y.saturating_add(view.pad as u16)
-    {
-        return sticky.line_idx;
+    if let Some(sticky) = &view.sticky {
+        if row == viewport_area.y.saturating_add(view.pad as u16) {
+            return sticky.line_idx;
+        }
     }
     for (y, row_) in &view.visible {
         if *y == row
@@ -1252,10 +1252,10 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     }
     // The plan-progress chip stands in for the panel title on terminals too
     // narrow to dock the panel.
-    if !plan_panel_visible(app, area)
-        && let Some((done, total)) = app.plan_progress()
-    {
-        mode.push_str(&format!("[plan {done}/{total}] "));
+    if !plan_panel_visible(app, area) {
+        if let Some((done, total)) = app.plan_progress() {
+            mode.push_str(&format!("[plan {done}/{total}] "));
+        }
     }
     if app.raw_markdown {
         mode.push_str("[raw] ");
@@ -1877,10 +1877,10 @@ mod tests {
         let mut cursor = None;
         for y in 0..20 {
             for x in 0..60 {
-                if let Some(cell) = buffer.cell((x, y))
-                    && cell.style().bg == Some(Color::Gray)
-                {
-                    cursor = Some((x, y));
+                if let Some(cell) = buffer.cell((x, y)) {
+                    if cell.style().bg == Some(Color::Gray) {
+                        cursor = Some((x, y));
+                    }
                 }
             }
         }
