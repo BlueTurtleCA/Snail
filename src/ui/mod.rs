@@ -11,6 +11,7 @@
 //! - [`app`]: the state machine tying it all together (pure).
 //! - [`render`]: ratatui widgets (rendering only).
 //! - [`tui`]: the crossterm event loop driving the app (I/O).
+//! - [`notify`]: the turn-end notification emitter (bell / OSC / toast).
 //! - [`animation`]: the startup animation (pure math + draw; the orchestrator
 //!   in `main` runs it concurrently with the spawn/initialize work).
 
@@ -21,6 +22,7 @@ pub(crate) mod guard;
 pub mod header;
 pub mod input;
 pub mod markdown;
+pub mod notify;
 pub mod paste;
 pub mod render;
 pub mod timeline;

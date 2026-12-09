@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use snail::config::{
-    CliFlags, Config, ConfigError, FileConfig, JobsSection, McpSection, ServerSection, ServerSpec,
-    SessionSection, UiSection,
+    CliFlags, Config, ConfigError, FileConfig, JobsSection, McpSection, NotifyMode, ServerSection,
+    ServerSpec, SessionSection, UiSection,
 };
 
 fn env_none(_key: &str) -> Option<String> {
@@ -60,6 +60,27 @@ fn mcp_defaults_enabled_and_file_can_disable() {
     };
     let config = Config::resolve(cli, env_none, file, &workspace).unwrap();
     assert!(!config.mcp_enabled);
+}
+
+#[test]
+fn notify_on_turn_defaults_to_osc_and_parses_from_file() {
+    let workspace = workspace_flag("ws", "notify-ws");
+    let cli = CliFlags {
+        server_command: Some("cmd".to_string()),
+        workspace: None,
+    };
+    let config = Config::resolve(cli.clone(), env_none, FileConfig::default(), &workspace).unwrap();
+    assert_eq!(config.notify_on_turn, NotifyMode::Osc);
+
+    let dir = fixtures::temp_dir("config-notify");
+    let path = dir.join("config.toml");
+    std::fs::write(
+        &path,
+        "[server]\ncommand = \"my-agent\"\n\n[ui]\nnotify_on_turn = \"toast\"\n",
+    )
+    .expect("write config");
+    let config = Config::from_file(cli, env_none, &dir, &path).unwrap();
+    assert_eq!(config.notify_on_turn, NotifyMode::Toast);
 }
 
 #[test]
@@ -206,6 +227,7 @@ fn file_values_loaded() {
             tool_timeline_limit: Some(5),
             startup_animation: Some(false),
             startup_animation_ms: Some(750),
+            notify_on_turn: Some(NotifyMode::Bell),
         },
         jobs: JobsSection {
             concurrency: Some(3),
@@ -222,6 +244,7 @@ fn file_values_loaded() {
     assert!(!config.startup_animation);
     assert_eq!(config.startup_animation_ms, 750);
     assert!(!config.mcp_enabled);
+    assert_eq!(config.notify_on_turn, NotifyMode::Bell);
 }
 
 #[test]

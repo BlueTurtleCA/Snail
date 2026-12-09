@@ -956,6 +956,12 @@ impl App {
         }
     }
 
+    /// Whether the turn that just ended completed normally (a non-cancel stop
+    /// reason). Gates both queue auto-delivery and the turn-end notification.
+    pub fn turn_completed(&self) -> bool {
+        self.turn_completed
+    }
+
     /// Appends a streamed chunk to the current line of the matching kind,
     /// starting a new line when no such line is open (turn start, or the
     /// previous line is a different kind). Whitespace-only chunks append to

@@ -16,12 +16,14 @@ use ratatui::prelude::CrosstermBackend;
 use tokio::task::JoinHandle;
 
 use crate::acp::{AcpClient, PromptEvent, PromptStream, SteeringOutcome};
+use crate::config::NotifyMode;
 use crate::mcp::tools::{PromptAnswer, PromptHub};
 use crate::sessions::{ResumeTarget, SessionEntry, SessionLog, age_label, now_ms, resolve_resume};
 
 use super::app::{App, MODEL_OPTION_ID, REASONING_OPTION_ID, SlashAction, parse_slash};
 use super::git;
 use super::guard::TerminalGuard;
+use super::notify::TurnNotifier;
 use super::paste::{PASTE_GAP, PasteCoalescer};
 use super::render::{self, TerminalView};
 use super::viewport::Line;
@@ -85,6 +87,7 @@ pub async fn run_tui(
     app: &mut App,
     session_log: &mut SessionLog,
     prompt_hub: &PromptHub,
+    notify: NotifyMode,
 ) -> Result<(), TuiError> {
     let _guard = TerminalGuard::enter().map_err(|e| TuiError::Terminal(e.to_string()))?;
     let mut stdout = io::stdout();
@@ -118,10 +121,14 @@ pub async fn run_tui(
     let mut coalescer = PasteCoalescer::new();
     // Status-bar git indicator (refreshed in the background; see GitTicker).
     let mut git_ticker = GitTicker::new();
+    // Turn-end notification emitter (configured via `[ui] notify_on_turn`).
+    let mut notifier = TurnNotifier::new(notify);
 
     while !quit {
         // Collect any finished git refresh / start one when due.
         git_ticker.tick(app).await;
+        // Reap finished toast-helper subprocesses from prior notifications.
+        notifier.reap();
 
         // Draw first so the UI is responsive.
         let width = terminal.size().map(|s| s.width as usize).unwrap_or(80);
@@ -267,6 +274,12 @@ pub async fn run_tui(
         // waiting for the next interval tick.
         if was_turning && !app.turning {
             git_ticker.force = true;
+            // Turn-end notification (`[ui] notify_on_turn`, default `osc`): only
+            // on normal completion — cancels and errors are already visible in
+            // the status bar / error banner.
+            if app.turn_completed() {
+                notifier.notify_turn_done();
+            }
             // Auto-deliver the next queued message when the turn completed
             // normally. It leaves the pending dock and is echoed into the
             // conversation here, so the dock never hides what was sent. A

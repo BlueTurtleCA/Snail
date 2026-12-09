@@ -221,7 +221,14 @@ async fn run_ui(cli: &Cli) -> i32 {
         None => snail::sessions::SessionLog::disabled(),
     };
 
-    let ui_result = run_tui(&client, &mut app, &mut session_log, &prompt_hub).await;
+    let ui_result = run_tui(
+        &client,
+        &mut app,
+        &mut session_log,
+        &prompt_hub,
+        config.notify_on_turn,
+    )
+    .await;
 
     // Shut down cleanly regardless.
     if let Some(endpoint) = mcp_endpoint {

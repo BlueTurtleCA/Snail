@@ -25,6 +25,7 @@
 //! tool_timeline_limit = 20
 //! startup_animation = true
 //! startup_animation_ms = 2000
+//! notify_on_turn = "osc"
 //!
 //! [jobs]
 //! concurrency = 1
@@ -61,6 +62,10 @@ pub const DEFAULT_JOBS_CONCURRENCY: usize = 1;
 /// Default for `[mcp] enabled`: Snail offers its MCP prompt server to the
 /// agent unless turned off.
 pub const DEFAULT_MCP_ENABLED: bool = true;
+/// Default for `[ui] notify_on_turn`: terminal escape sequences (OSC 777 +
+/// OSC 9), which show a native notification on terminals that support them and
+/// are silently ignored elsewhere.
+pub const DEFAULT_NOTIFY_ON_TURN: NotifyMode = NotifyMode::Osc;
 
 /// Errors from config loading/resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +92,30 @@ impl std::fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+/// How Snail alerts the user when a turn ends (config: `[ui] notify_on_turn`).
+///
+/// - [`Off`]: never notify.
+/// - [`Bell`]: emit a terminal bell (`BEL`, `\x07`); the terminal's own
+///   bell/flash/sound setting decides what the user sees.
+/// - [`Osc`]: emit `OSC 777` + `OSC 9` escape sequences. Terminals that
+///   support them (Ghostty, kitty, iTerm2, WezTerm, Warp, VS Code, recent
+///   Windows Terminal) show a native notification; others ignore the bytes.
+/// - [`Toast`]: spawn the platform notification helper (`osascript` on macOS,
+///   `notify-send` on Linux, a PowerShell WinRT toast on Windows) for delivery
+///   that doesn't depend on terminal support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NotifyMode {
+    /// No notification.
+    Off,
+    /// Terminal bell.
+    Bell,
+    /// Terminal escape sequences (the default).
+    Osc,
+    /// Platform notification helper subprocess.
+    Toast,
+}
 
 /// The resolved server spec (see [`ServerSpec`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,6 +159,8 @@ pub struct Config {
     /// Whether Snail advertises its MCP prompt server to the agent via
     /// `session/new`'s `mcpServers` (interactive mode only).
     pub mcp_enabled: bool,
+    /// How the interactive TUI alerts the user when a turn ends.
+    pub notify_on_turn: NotifyMode,
 }
 
 /// The on-disk config file shape (all sections optional).
@@ -164,6 +195,7 @@ pub struct UiSection {
     pub tool_timeline_limit: Option<usize>,
     pub startup_animation: Option<bool>,
     pub startup_animation_ms: Option<u64>,
+    pub notify_on_turn: Option<NotifyMode>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -231,6 +263,7 @@ impl Config {
                 .unwrap_or(DEFAULT_STARTUP_ANIMATION_MS),
             jobs_concurrency: file.jobs.concurrency.unwrap_or(DEFAULT_JOBS_CONCURRENCY),
             mcp_enabled: file.mcp.enabled.unwrap_or(DEFAULT_MCP_ENABLED),
+            notify_on_turn: file.ui.notify_on_turn.unwrap_or(DEFAULT_NOTIFY_ON_TURN),
         })
     }
 }
