@@ -93,6 +93,10 @@ pub enum RowKind {
     Separator,
     /// A user message.
     User,
+    /// The half-height padding row above a user message band.
+    UserBandTop,
+    /// The half-height padding row below a user message band.
+    UserBandBottom,
     /// An assistant response.
     Assistant,
     /// The header row of a thought block ("▾ Thinking (2s)").
@@ -741,7 +745,46 @@ impl Viewport {
                         body_rows(&mut rows, i, RowKind::Assistant, text, wrap_width);
                     }
                 }
-                Line::User { text } => body_rows(&mut rows, i, RowKind::User, text, wrap_width),
+                Line::User { text } => {
+                    // A band with half-height padding rows above and below
+                    // the text (the input box's edge treatment). The first
+                    // text line carries the action chevron ("▾ "), the rest
+                    // align under it with a two-space indent; every line
+                    // wraps two columns narrower to make room for its prefix.
+                    let mut wrapped = Vec::new();
+                    for logical in text.split('\n') {
+                        let width = wrap_width
+                            .saturating_sub(super::render::USER_ROW_PREFIX_COLS)
+                            .max(1);
+                        wrapped.extend(wrap_text(logical, width));
+                    }
+                    while wrapped.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+                        wrapped.pop();
+                    }
+                    if wrapped.is_empty() {
+                        continue;
+                    }
+                    rows.push(DisplayRow::plain(
+                        Some(i),
+                        RowKind::UserBandTop,
+                        String::new(),
+                    ));
+                    for (k, line_text) in wrapped.into_iter().enumerate() {
+                        let text = if k == 0 {
+                            format!("{} {line_text}", super::render::USER_ROW_CHEVRON)
+                        } else if line_text.trim().is_empty() {
+                            line_text
+                        } else {
+                            format!("  {line_text}")
+                        };
+                        rows.push(DisplayRow::plain(Some(i), RowKind::User, text));
+                    }
+                    rows.push(DisplayRow::plain(
+                        Some(i),
+                        RowKind::UserBandBottom,
+                        String::new(),
+                    ));
+                }
                 Line::System { text, error } => {
                     let kind = if *error {
                         RowKind::SystemError
@@ -1104,7 +1147,9 @@ mod tests {
             },
             80,
         );
-        assert_eq!(vp.display_rows(80, None).len(), 1);
+        // The user line is a band: a half-height padding row, the text, and
+        // another padding row.
+        assert_eq!(vp.display_rows(80, None).len(), 3);
         vp.push(
             Line::Assistant {
                 text: "hi".to_string(),
@@ -1112,10 +1157,12 @@ mod tests {
             80,
         );
         let rows = vp.display_rows(80, None);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].kind, RowKind::User);
-        assert_eq!(rows[1].kind, RowKind::Separator);
-        assert_eq!(rows[2].kind, RowKind::Assistant);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].kind, RowKind::UserBandTop);
+        assert_eq!(rows[1].kind, RowKind::User);
+        assert_eq!(rows[2].kind, RowKind::UserBandBottom);
+        assert_eq!(rows[3].kind, RowKind::Separator);
+        assert_eq!(rows[4].kind, RowKind::Assistant);
     }
 
     #[test]
@@ -1434,10 +1481,13 @@ mod tests {
             80,
         );
         let rows = vp.display_rows(80, None);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].text(), "FOO");
-        assert_eq!(rows[1].text(), "");
-        assert_eq!(rows[2].text(), "BAR");
+        // The band's two padding rows around the three text rows.
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].kind, RowKind::UserBandTop);
+        assert_eq!(rows[1].text(), "▸ FOO");
+        assert_eq!(rows[2].text(), "");
+        assert_eq!(rows[3].text(), "  BAR");
+        assert_eq!(rows[4].kind, RowKind::UserBandBottom);
     }
 
     #[test]
@@ -1829,7 +1879,10 @@ mod tests {
             80,
         );
         let rows = vp.display_rows(80, None);
-        assert_eq!(rows[0].text(), "**hi**");
+        // rows[0] is the band's top padding row; the text row keeps the
+        // markers verbatim (raw mode) behind the action chevron.
+        assert_eq!(rows[0].kind, RowKind::UserBandTop);
+        assert_eq!(rows[1].text(), "▸ **hi**");
     }
 
     #[test]

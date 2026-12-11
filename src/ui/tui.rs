@@ -151,8 +151,11 @@ pub async fn run_tui(
             while !quit
                 && event::poll(Duration::ZERO).map_err(|e| TuiError::Terminal(e.to_string()))?
             {
-                if let Ok(event) = event::read() {
-                    match event {
+                // A read error means stdin hit EOF — the terminal is gone.
+                // Polling a permanently-readable fd would spin forever, so
+                // end the loop and let the caller shut down cleanly.
+                match event::read() {
+                    Ok(event) => match event {
                         Event::Key(key) => {
                             if should_handle_key(&key) {
                                 let rapid = coalescer.tick();
@@ -245,7 +248,8 @@ pub async fn run_tui(
                             }
                         }
                         _ => {}
-                    }
+                    },
+                    Err(err) => return Err(TuiError::Terminal(err.to_string())),
                 }
             }
             // The queue is drained: whatever is buffered is a complete

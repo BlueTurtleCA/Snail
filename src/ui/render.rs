@@ -67,6 +67,12 @@ const INPUT_PADDING: u16 = 2;
 const INPUT_VPAD: u16 = 1;
 /// The columns the input text is inset by: the bar plus the left padding.
 const INPUT_LEFT_INSET: u16 = INPUT_BAR + INPUT_PADDING;
+/// The chevron the *first* line of a user message carries in the viewport —
+/// the same one actions use beside "Thinking" / "Editing". Continuation
+/// lines align under the text with a two-space indent instead.
+pub(crate) const USER_ROW_CHEVRON: char = '▸';
+/// The columns the chevron-plus-space prefix takes.
+pub(crate) const USER_ROW_PREFIX_COLS: usize = 2;
 /// Max pending-dock rows: queued messages beyond this collapse into a
 /// "+N more queued" summary line.
 const PENDING_MAX_ROWS: usize = 4;
@@ -384,16 +390,18 @@ fn welcome_lines() -> Vec<TuiLine<'static>> {
 /// welcome screen is up, the snail + name are pinned near the top-left of the
 /// viewport (two lines down, indented four columns) and the content keeps its
 /// bottom-anchored place below. When the conversation overflows the viewport,
-/// the rightmost column is reserved for the scrollbar (see
-/// [`scrollbar_hit`] for its mouse handling).
+/// the rightmost column is reserved for the scrollbar, with one column of
+/// padding between the content and the track (see [`scrollbar_hit`] for its
+/// mouse handling).
 fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
     let view = viewport_frame(app, area);
-    let overflow = view.total > area.height as usize && area.width > 1;
-    // With the scrollbar up, the content renders one column narrower so no
-    // text or code-block band slides underneath it.
+    let overflow = view.total > area.height as usize && area.width > 2;
+    // With the scrollbar up, the content renders two columns narrower: the
+    // scrollbar's own column, plus one column of padding so no text or
+    // code-block band touches the track.
     let content = if overflow {
         Rect {
-            width: area.width - 1,
+            width: area.width - 2,
             ..area
         }
     } else {
@@ -479,7 +487,7 @@ pub fn scrollbar_hit(
     }
     let width = viewport_area.width as usize;
     let total = app.viewport.row_count(width.saturating_sub(2).max(1));
-    total > viewport_area.height as usize && viewport_area.width > 1
+    total > viewport_area.height as usize && viewport_area.width > 2
 }
 
 /// The logical index of the collapsible header row (thought or tool call)
@@ -541,17 +549,40 @@ pub fn plan_toggle_at(
     row == panel.y && col >= panel.x && col < panel.x + panel.width
 }
 
+/// A half-height padding row at a user message band's edge: the band colour
+/// as half-block glyphs, so the edge reads as roughly 50% of a row (the
+/// same treatment as the input box's edges).
+fn band_edge_row(glyph: char, width: usize) -> TuiLine<'static> {
+    TuiLine::from(Span::styled(
+        glyph.to_string().repeat(width),
+        Style::default().fg(INPUT_BG),
+    ))
+}
+
 /// Renders one display row. `width` is the viewport width used to pad
 /// code-block background bands to the full row.
 fn render_row(row: &DisplayRow, width: usize) -> TuiLine<'_> {
     match row.kind {
         RowKind::Separator => TuiLine::from(""),
-        RowKind::User => TuiLine::from(Span::styled(
-            row.text(),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )),
+        RowKind::User => {
+            // The input box's background colour as a full-width band (the
+            // "> " prefix of the first line is part of the row's text).
+            let text = row.text();
+            let used = text.chars().count();
+            let mut spans = vec![Span::styled(
+                text.to_string(),
+                Style::default().fg(Color::White).bg(INPUT_BG),
+            )];
+            if used < width {
+                spans.push(Span::styled(
+                    " ".repeat(width - used),
+                    Style::default().bg(INPUT_BG),
+                ));
+            }
+            TuiLine::from(spans)
+        }
+        RowKind::UserBandTop => band_edge_row('▄', width),
+        RowKind::UserBandBottom => band_edge_row('▀', width),
         RowKind::Assistant => {
             let mut line = TuiLine::from(
                 row.spans
@@ -2206,8 +2237,9 @@ mod tests {
                     continue;
                 };
                 let st = cell.style();
-                // h1 headings: cyan + bold + underlined (user lines are cyan +
-                // bold *without* underline, so this is unambiguous).
+                // h1 headings: cyan + bold + underlined (user lines carry
+                // the input band's background, not cyan, so this is
+                // unambiguous).
                 if st.fg == Some(Color::Cyan)
                     && st
                         .add_modifier
@@ -2365,6 +2397,49 @@ mod tests {
     }
 
     #[test]
+    fn the_scrollbar_has_a_column_of_padding_from_the_content() {
+        let area = Rect::new(0, 0, 60, 20);
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.welcome = false;
+        // A user message long enough to overflow the viewport (so the
+        // scrollbar is up) and paint the band.
+        let long = (0..25)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.note_user_message(&long);
+        let viewport_area = screen_layout(&app, None, framed_area(area))[2];
+        let col = viewport_area.x + viewport_area.width - 1;
+        let buffer = render_buffer(&app, 60, 20);
+        // The thumb is up, on the rightmost column ...
+        let thumb = buffer
+            .cell((col, viewport_area.y + viewport_area.height - 1))
+            .expect("cell");
+        assert_eq!(thumb.style().bg, Some(Color::DarkGray));
+        // ... and the band never reaches the track: the column between them
+        // is untouched padding.
+        let mut band_rows = 0;
+        for y in viewport_area.y..viewport_area.y + viewport_area.height {
+            let band = (0..viewport_area.width.saturating_sub(2)).any(|x| {
+                buffer
+                    .cell((viewport_area.x + x, y))
+                    .map(|c| c.style().bg == Some(INPUT_BG))
+                    .unwrap_or(false)
+            });
+            if band {
+                band_rows += 1;
+                let padding = buffer.cell((col - 1, y)).expect("cell");
+                assert_ne!(
+                    padding.style().bg,
+                    Some(INPUT_BG),
+                    "the band touches the scrollbar at row {y}"
+                );
+            }
+        }
+        assert!(band_rows > 0, "no band row rendered");
+    }
+
+    #[test]
     fn scrollbar_hit_covers_only_the_rightmost_viewport_column() {
         let area = Rect::new(0, 0, 60, 20);
         let (app, viewport_area) = sticky_test_app(area);
@@ -2463,5 +2538,57 @@ mod tests {
         let buffer = render_buffer(&app, 60, 20);
         let bar = buffer.cell((input.x, input.y)).expect("cell");
         assert_eq!(bar.style().fg, Some(Color::Cyan));
+    }
+
+    #[test]
+    fn user_rows_carry_the_input_background_with_an_action_chevron() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.note_user_message("one\ntwo");
+        let area = Rect::new(0, 0, 60, 20);
+        let viewport = screen_layout(&app, None, framed_area(area))[2];
+        let buffer = render_buffer(&app, 60, 20);
+        // The band's first text row opens with the action chevron, in the
+        // input's background colour.
+        let mut text_y = None;
+        for y in viewport.y..viewport.y + viewport.height {
+            if let Some(cell) = buffer.cell((viewport.x, y)) {
+                if cell.symbol() == "▸" {
+                    text_y = Some(y);
+                }
+            }
+        }
+        let y = text_y.expect("no user chevron cell found");
+        let prefix = buffer.cell((viewport.x, y)).expect("cell");
+        assert_eq!(prefix.style().bg, Some(INPUT_BG));
+        // The text follows the chevron, on the same band background in white.
+        let text_cell = buffer
+            .cell((viewport.x + USER_ROW_PREFIX_COLS as u16, y))
+            .expect("cell");
+        assert_eq!(text_cell.symbol(), "o");
+        assert_eq!(text_cell.style().fg, Some(Color::White));
+        assert_eq!(text_cell.style().bg, Some(INPUT_BG));
+        // Continuation lines carry no chevron; they align under the text
+        // with a two-space indent on the band background.
+        let second_indent = buffer.cell((viewport.x, y + 1)).expect("cell");
+        assert_eq!(second_indent.symbol(), " ");
+        assert_eq!(second_indent.style().bg, Some(INPUT_BG));
+        let second = buffer
+            .cell((viewport.x + USER_ROW_PREFIX_COLS as u16, y + 1))
+            .expect("cell");
+        assert_eq!(second.symbol(), "t");
+        assert_eq!(second.style().bg, Some(INPUT_BG));
+        // The band's edges are half-height padding rows in the band colour
+        // (the input box's edge treatment).
+        let top = buffer.cell((viewport.x, y - 1)).expect("cell");
+        assert_eq!(top.symbol(), "▄");
+        assert_eq!(top.style().fg, Some(INPUT_BG));
+        let bottom = buffer.cell((viewport.x, y + 2)).expect("cell");
+        assert_eq!(bottom.symbol(), "▀");
+        assert_eq!(bottom.style().fg, Some(INPUT_BG));
+        // The band fills the rows to their right edges.
+        let fill = buffer
+            .cell((viewport.x + viewport.width - 1, y))
+            .expect("cell");
+        assert_eq!(fill.style().bg, Some(INPUT_BG));
     }
 }
