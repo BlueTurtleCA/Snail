@@ -6,7 +6,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line as TuiLine, Span},
-    widgets::{Block, Borders, Clear, Padding, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph},
 };
 
 use crate::mcp::tools::ToolName;
@@ -47,9 +47,26 @@ const PLAN_PANEL_GAP: u16 = 1;
 /// the plan panel; narrower terminals keep the chat full-width and rely on
 /// the status-bar progress chip instead.
 const PLAN_PANEL_MIN_WIDTH: u16 = 98;
-/// Min and max input rows (grows with content, capped).
-const INPUT_MIN_ROWS: usize = 2;
+/// Min and max text rows inside the input box (grows with content, capped;
+/// the vertical padding rows are added on top).
+const INPUT_MIN_ROWS: usize = 1;
 const INPUT_MAX_ROWS: usize = 5;
+/// The input area's background: a shade lighter than the black viewport
+/// (Copilot-style input), with the left bar marking its edge.
+const INPUT_BG: Color = Color::Rgb(30, 30, 30);
+/// The input band's left bar: a one-column background stripe in the bar
+/// colour (no glyph), marking the band's edge.
+const INPUT_BAR: u16 = 1;
+/// Padding inside the input band: two columns of breathing room on each
+/// side of the text, so it never hugs the band's edges.
+const INPUT_PADDING: u16 = 2;
+/// Vertical padding inside the input band: half-height band rows above and
+/// below the text (half-block glyphs, so the padding reads as roughly 50%
+/// of a row instead of a full blank line; the bar stripe tapers with the
+/// same half-blocks, in the bar colour).
+const INPUT_VPAD: u16 = 1;
+/// The columns the input text is inset by: the bar plus the left padding.
+const INPUT_LEFT_INSET: u16 = INPUT_BAR + INPUT_PADDING;
 /// Max pending-dock rows: queued messages beyond this collapse into a
 /// "+N more queued" summary line.
 const PENDING_MAX_ROWS: usize = 4;
@@ -239,15 +256,20 @@ fn ellipsize(text: &str, width: usize) -> String {
     out
 }
 
+/// The input area's height: the wrapped row count clamped to
+/// [`INPUT_MIN_ROWS`]..[`INPUT_MAX_ROWS`], plus the vertical padding rows
+/// above and below the text (the box has no border, so every row is band).
 fn input_rows(app: &App, terminal_width: u16) -> usize {
-    let inner_width = terminal_width.saturating_sub(2).max(1) as usize;
+    let inner_width = terminal_width
+        .saturating_sub(INPUT_LEFT_INSET + INPUT_PADDING)
+        .max(1) as usize;
     let wrapped_rows: usize = app
         .input
         .lines()
         .iter()
         .map(|l| wrap_input_line(l, inner_width).len())
         .sum();
-    wrapped_rows.clamp(INPUT_MIN_ROWS, INPUT_MAX_ROWS) + 2
+    wrapped_rows.clamp(INPUT_MIN_ROWS, INPUT_MAX_ROWS) + 2 * INPUT_VPAD as usize
 }
 
 /// Renders the header bar.
@@ -263,6 +285,8 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
 /// computed in a single `display_rows` pass (shared by [`render_viewport`]
 /// and [`collapsible_header_at`], so neither lays the viewport out twice).
 struct ViewportFrame {
+    /// The total number of rendered rows (the scrollbar needs it).
+    total: usize,
     /// The number of blank rows above the content (bottom anchoring).
     pad: usize,
     /// The visible (screen row, logical display row) pairs.
@@ -298,6 +322,7 @@ fn viewport_frame(app: &App, area: Rect) -> ViewportFrame {
         sticky_header(visible.first().map(|(_, row)| row), &rows[..start])
     };
     ViewportFrame {
+        total,
         pad,
         visible,
         sticky,
@@ -358,9 +383,22 @@ fn welcome_lines() -> Vec<TuiLine<'static>> {
 /// Renders the message viewport (bottom-anchored, scrolled). While the
 /// welcome screen is up, the snail + name are pinned near the top-left of the
 /// viewport (two lines down, indented four columns) and the content keeps its
-/// bottom-anchored place below.
+/// bottom-anchored place below. When the conversation overflows the viewport,
+/// the rightmost column is reserved for the scrollbar (see
+/// [`scrollbar_hit`] for its mouse handling).
 fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
     let view = viewport_frame(app, area);
+    let overflow = view.total > area.height as usize && area.width > 1;
+    // With the scrollbar up, the content renders one column narrower so no
+    // text or code-block band slides underneath it.
+    let content = if overflow {
+        Rect {
+            width: area.width - 1,
+            ..area
+        }
+    } else {
+        area
+    };
     let mut pad = view.pad;
 
     let mut lines: Vec<TuiLine> = Vec::new();
@@ -379,15 +417,69 @@ fn render_viewport(frame: &mut Frame, area: Rect, app: &App) {
     // The sticky header replaces the topmost visible row when a block's
     // header has scrolled off the top of the viewport.
     if let Some(header) = &view.sticky {
-        lines.push(render_row_sticky_header(header, area.width as usize));
+        lines.push(render_row_sticky_header(header, content.width as usize));
         rows.next();
     }
     for (_y, row) in rows {
-        lines.push(render_row(row, area.width as usize));
+        lines.push(render_row(row, content.width as usize));
     }
 
     let paragraph = Paragraph::new(lines).style(Style::default().fg(Color::White));
-    frame.render_widget(paragraph, area);
+    frame.render_widget(paragraph, content);
+    if overflow {
+        // The scrollbar is a background-coloured thumb with no glyphs: the
+        // terminal paints background cells as full-cell rectangles, so the
+        // thumb tiles seamlessly, unlike glyph-drawn tracks/thumbs whose
+        // cells can show hairline gaps between them.
+        let height = area.height as usize;
+        let total = view.total;
+        // The viewport counts its scroll from the bottom; the thumb counts
+        // from the top (overflow guarantees max_top >= 1).
+        let top = total.saturating_sub(height + app.viewport.scroll_offset());
+        let max_top = total.saturating_sub(height);
+        // Thumb height: the visible fraction of the content, at least one
+        // cell; thumb top: proportional across the remaining track.
+        let thumb_h = ((height * height) / total).clamp(1, height);
+        let thumb_top = (top * (height - thumb_h)) / max_top;
+        let track = Rect {
+            x: area.x + area.width - 1,
+            width: 1,
+            ..area
+        };
+        let thumb_style = Style::default().bg(Color::DarkGray);
+        let lines: Vec<TuiLine> = (0..height)
+            .map(|y| {
+                if (thumb_top..thumb_top + thumb_h).contains(&y) {
+                    TuiLine::from(Span::styled(" ", thumb_style))
+                } else {
+                    TuiLine::from("")
+                }
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), track);
+    }
+}
+
+/// Whether `(row, col)` is a hit on the chat viewport's scrollbar (the
+/// rightmost viewport column, shown only while the conversation overflows
+/// the viewport). The TUI uses this to grab-and-drag the scrollbar.
+pub fn scrollbar_hit(
+    app: &App,
+    terminal_view: Option<&TerminalView>,
+    area: Rect,
+    row: u16,
+    col: u16,
+) -> bool {
+    let viewport_area = screen_layout(app, terminal_view, framed_area(area))[2];
+    if col != viewport_area.x + viewport_area.width - 1 {
+        return false;
+    }
+    if row < viewport_area.y || row >= viewport_area.y + viewport_area.height {
+        return false;
+    }
+    let width = viewport_area.width as usize;
+    let total = app.viewport.row_count(width.saturating_sub(2).max(1));
+    total > viewport_area.height as usize && viewport_area.width > 1
 }
 
 /// The logical index of the collapsible header row (thought or tool call)
@@ -1182,12 +1274,20 @@ fn answer_lines(
     (out, cursor_row)
 }
 
-/// Renders the input area. Long logical lines are word-wrapped into display
-/// segments and the box scrolls so the cursor stays visible.
+/// Renders the input area: a Copilot-style box — no border, a lighter
+/// background, a bar-coloured stripe on the left (cyan while plan mode is
+/// on), and half-height padding rows above and below the text. Long logical
+/// lines are word-wrapped into display segments and the box scrolls so the
+/// cursor stays visible.
 fn render_input(frame: &mut Frame, area: Rect, app: &App) {
-    // 2 for the border, 2 more for the horizontal padding.
-    let inner_width = area.width.saturating_sub(4).max(1) as usize;
-    let inner_height = area.height.saturating_sub(2).max(1) as usize;
+    // The bar plus the left padding; the right padding keeps wrapped text
+    // clear of the band's edge.
+    let inner_width = area
+        .width
+        .saturating_sub(INPUT_LEFT_INSET + INPUT_PADDING)
+        .max(1) as usize;
+    // The text rows between the vertical padding rows.
+    let inner_height = area.height.saturating_sub(2 * INPUT_VPAD).max(1) as usize;
     let lines = app.input.lines();
 
     let segments: Vec<_> = lines
@@ -1203,40 +1303,59 @@ fn render_input(frame: &mut Frame, area: Rect, app: &App) {
     // Scroll just enough that the cursor's row is visible.
     let scroll = cursor_row.saturating_sub(inner_height.saturating_sub(1));
 
-    let visible: Vec<TuiLine> = segments
-        .iter()
-        .skip(scroll)
-        .take(inner_height)
-        .map(|seg| {
-            TuiLine::from(Span::styled(
-                seg.text.clone(),
-                Style::default().fg(Color::White),
-            ))
-        })
-        .collect();
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .padding(Padding::horizontal(1))
-        .title(" Prompt ")
-        // Cyan border (the header's blue) while plan mode is on: the mode
-        // flag stays engaged after the buffer clears, so the border does too.
-        .border_style(if app.plan_active() {
-            Style::default().fg(Color::Cyan)
-        } else {
-            Style::default()
-        });
-    let paragraph = Paragraph::new(visible).block(block);
+    // The bar stays engaged after the buffer clears (like the old border):
+    // the mode flag outlives the text.
+    let bar_color = if app.plan_active() {
+        Color::Cyan
+    } else {
+        Color::DarkGray
+    };
+    let width = area.width as usize;
+    // The bar is a background stripe in the bar colour (no glyph), matching
+    // the band's half-height treatment: the padding rows are half-block rows
+    // in the bar colour and the band colour, so the whole box reads as if the
+    // text carried ~50% padding instead of a full blank row on each side.
+    let edge_row = |glyph: char| {
+        TuiLine::from(vec![
+            Span::styled(glyph.to_string(), Style::default().fg(bar_color)),
+            Span::styled(
+                vec![glyph; width.saturating_sub(1)]
+                    .into_iter()
+                    .collect::<String>(),
+                Style::default().fg(INPUT_BG),
+            ),
+        ])
+    };
+    let mut visible: Vec<TuiLine> = (0..INPUT_VPAD).map(|_| edge_row('▄')).collect();
+    // Full band rows: the bar stripe, then the band-coloured padding, text
+    // and fill up to the edge.
+    visible.extend(segments.iter().skip(scroll).take(inner_height).map(|seg| {
+        let used = 1 + INPUT_PADDING as usize + seg.text.chars().count();
+        TuiLine::from(vec![
+            Span::styled(" ", Style::default().bg(bar_color)),
+            Span::styled(
+                format!("{}{}", " ".repeat(INPUT_PADDING as usize), seg.text),
+                Style::default().fg(Color::White).bg(INPUT_BG),
+            ),
+            Span::styled(
+                " ".repeat(width.saturating_sub(used)),
+                Style::default().bg(INPUT_BG),
+            ),
+        ])
+    }));
+    visible.extend((0..INPUT_VPAD).map(|_| edge_row('▀')));
+    let paragraph = Paragraph::new(visible);
     frame.render_widget(paragraph, area);
 
-    // Position the cursor inside the input box (account for the border, the
-    // wrap scroll, and keep it off the right border).
+    // Position the cursor inside the input area (account for the bar, the
+    // vertical padding, the wrap scroll, and keep it off the right edge).
     let cursor_x = area
         .x
-        .saturating_add(2)
+        .saturating_add(INPUT_LEFT_INSET)
         .saturating_add(cursor_col.min(inner_width.saturating_sub(1)) as u16);
     let cursor_y = area
         .y
-        .saturating_add(1)
+        .saturating_add(INPUT_VPAD)
         .saturating_add(cursor_row.saturating_sub(scroll) as u16);
     frame.set_cursor_position((cursor_x, cursor_y));
 }
@@ -2200,5 +2319,149 @@ mod tests {
         // the sticky strip is no longer needed.
         app.viewport.scroll_up(500);
         assert!(viewport_frame(&app, viewport_area).sticky.is_none());
+    }
+
+    #[test]
+    fn scrollbar_thumb_is_a_background_cell_at_the_expected_end() {
+        let area = Rect::new(0, 0, 60, 20);
+        let (app, viewport_area) = sticky_test_app(area);
+        let col = viewport_area.x + viewport_area.width - 1;
+        let bottom = viewport_area.y + viewport_area.height - 1;
+        let bg = |app: &App, y: u16| {
+            render_buffer(app, 60, 20)
+                .cell((col, y))
+                .expect("cell")
+                .style()
+                .bg
+        };
+        // Pinned to the bottom: the thumb (a background-coloured cell) sits
+        // at the bottom of the track, and the track above it is untouched.
+        assert_eq!(bg(&app, bottom), Some(Color::DarkGray));
+        assert_ne!(bg(&app, bottom - 1), Some(Color::DarkGray));
+        // Scrolled all the way up, the thumb moves to the top.
+        let mut scrolled = app.clone();
+        scrolled.viewport.scroll_up(500);
+        assert_eq!(bg(&scrolled, viewport_area.y), Some(Color::DarkGray));
+        assert_ne!(bg(&scrolled, bottom), Some(Color::DarkGray));
+    }
+
+    #[test]
+    fn no_scrollbar_when_the_conversation_fits() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.welcome = false;
+        app.note_user_message("hi");
+        let area = Rect::new(0, 0, 60, 20);
+        let viewport_area = screen_layout(&app, None, framed_area(area))[2];
+        let col = viewport_area.x + viewport_area.width - 1;
+        let buffer = render_buffer(&app, 60, 20);
+        for y in viewport_area.y..viewport_area.y + viewport_area.height {
+            let c = buffer.cell((col, y)).expect("cell");
+            assert_ne!(
+                c.style().bg,
+                Some(Color::DarkGray),
+                "scrollbar thumb leaked at row {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrollbar_hit_covers_only_the_rightmost_viewport_column() {
+        let area = Rect::new(0, 0, 60, 20);
+        let (app, viewport_area) = sticky_test_app(area);
+        let col = viewport_area.x + viewport_area.width - 1;
+        assert!(scrollbar_hit(&app, None, area, viewport_area.y, col));
+        assert!(scrollbar_hit(
+            &app,
+            None,
+            area,
+            viewport_area.y + viewport_area.height - 1,
+            col
+        ));
+        // One column left, or a row above / below the viewport: no hit.
+        assert!(!scrollbar_hit(&app, None, area, viewport_area.y, col - 1));
+        assert!(!scrollbar_hit(&app, None, area, viewport_area.y - 1, col));
+        assert!(!scrollbar_hit(
+            &app,
+            None,
+            area,
+            viewport_area.y + viewport_area.height,
+            col
+        ));
+    }
+
+    #[test]
+    fn input_box_has_half_height_padding_rows_above_and_below_the_text() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.welcome = false;
+        app.input.insert_str("hello");
+        let area = Rect::new(0, 0, 60, 20);
+        let input = screen_layout(&app, None, framed_area(area))[8];
+        // One text row wrapped in half-height padding rows.
+        assert_eq!(input.height, 1 + 2 * INPUT_VPAD);
+        let buffer = render_buffer(&app, 60, 20);
+        // The bar is a background stripe, not a glyph: on the padding rows
+        // it tapers with the same half-blocks, in the bar colour ...
+        let top_bar = buffer.cell((input.x, input.y)).expect("cell");
+        assert_eq!(top_bar.symbol(), "▄");
+        assert_eq!(top_bar.style().fg, Some(Color::DarkGray));
+        let bottom_bar = buffer
+            .cell((input.x, input.y + input.height - 1))
+            .expect("cell");
+        assert_eq!(bottom_bar.symbol(), "▀");
+        assert_eq!(bottom_bar.style().fg, Some(Color::DarkGray));
+        // ... and on the text rows it is a solid stripe of the bar colour.
+        let stripe = buffer.cell((input.x, input.y + INPUT_VPAD)).expect("cell");
+        assert_eq!(stripe.symbol(), " ");
+        assert_eq!(stripe.style().bg, Some(Color::DarkGray));
+        // ... and the padding rows are half-height bands: a half-block
+        // glyph coloured with the band colour, filling only half of the
+        // cell (no full-cell background).
+        let top_edge = buffer
+            .cell((input.x + INPUT_LEFT_INSET, input.y))
+            .expect("cell");
+        assert_eq!(top_edge.symbol(), "▄");
+        assert_eq!(top_edge.style().fg, Some(INPUT_BG));
+        // The cell is not fully painted: only the half-block's half carries
+        // the band colour.
+        assert_ne!(top_edge.style().bg, Some(INPUT_BG));
+        let bottom_edge = buffer
+            .cell((input.x + INPUT_LEFT_INSET, input.y + input.height - 1))
+            .expect("cell");
+        assert_eq!(bottom_edge.symbol(), "▀");
+        assert_eq!(bottom_edge.style().fg, Some(INPUT_BG));
+        assert_ne!(bottom_edge.style().bg, Some(INPUT_BG));
+        // The text sits between the padding rows, past the bar and the left
+        // padding, on the full band background.
+        let text_cell = buffer
+            .cell((input.x + INPUT_LEFT_INSET, input.y + INPUT_VPAD))
+            .expect("cell");
+        assert_eq!(text_cell.symbol(), "h");
+        assert_eq!(text_cell.style().bg, Some(INPUT_BG));
+        // The old bordered "Prompt" box is gone.
+        let rows = render_rows(&app, 60, 20);
+        assert!(
+            !rows.iter().any(|r| r.contains("Prompt")),
+            "the Prompt title should be gone: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn input_box_grows_with_multiline_content() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.input.set_text("one\ntwo\nthree");
+        let area = Rect::new(0, 0, 60, 20);
+        let input = screen_layout(&app, None, framed_area(area))[8];
+        assert_eq!(input.height, 3 + 2 * INPUT_VPAD);
+    }
+
+    #[test]
+    fn input_bar_turns_cyan_in_plan_mode() {
+        let mut app = App::new(std::path::PathBuf::from("/ws"), false, true, 20);
+        app.plan_mode = true;
+        let area = Rect::new(0, 0, 60, 20);
+        let input = screen_layout(&app, None, framed_area(area))[8];
+        let buffer = render_buffer(&app, 60, 20);
+        let bar = buffer.cell((input.x, input.y)).expect("cell");
+        assert_eq!(bar.style().fg, Some(Color::Cyan));
     }
 }

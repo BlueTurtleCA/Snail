@@ -386,6 +386,10 @@ pub struct App {
     /// time; arrow keys adjust it when the content is taller than the
     /// terminal).
     pub help_scroll: usize,
+    /// While the mouse is grabbing the viewport's scrollbar: the row of the
+    /// last drag event (drag deltas are computed against it). `None` when no
+    /// drag is in flight.
+    pub scrollbar_drag: Option<u16>,
 }
 
 impl App {
@@ -430,6 +434,7 @@ impl App {
             config_selector: None,
             help_open: false,
             help_scroll: 0,
+            scrollbar_drag: None,
         }
     }
 

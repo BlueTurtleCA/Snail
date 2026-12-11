@@ -357,9 +357,9 @@ fn tail_lines(text: &str, max: usize) -> String {
 /// Rows scrolled per mouse-wheel notch.
 const WHEEL_SCROLL_LINES: usize = 3;
 
-/// Handles a mouse event: the wheel scrolls the message viewport; a left
-/// click on a collapsible header row (thought or tool call) toggles the
-/// block's collapsed state.
+/// Handles a mouse event: the wheel scrolls the message viewport; the
+/// scrollbar can be grabbed and dragged; a left click on a collapsible header
+/// row (thought or tool call) toggles the block's collapsed state.
 fn handle_mouse(
     mouse: MouseEvent,
     app: &mut App,
@@ -380,7 +380,9 @@ fn handle_mouse(
             app.viewport.scroll_down(WHEEL_SCROLL_LINES);
             return;
         }
-        MouseEventKind::Down(MouseButton::Left) => {}
+        MouseEventKind::Down(MouseButton::Left)
+        | MouseEventKind::Drag(MouseButton::Left)
+        | MouseEventKind::Up(MouseButton::Left) => {}
         _ => return,
     }
     let Ok(size) = terminal.size() else {
@@ -388,6 +390,36 @@ fn handle_mouse(
     };
     let terminal_view = build_terminal_view(client, app);
     let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+    // Grabbing the viewport scrollbar starts a drag: the conversation follows
+    // the pointer until the button is released.
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            if render::scrollbar_hit(app, terminal_view.as_ref(), area, mouse.row, mouse.column) {
+                app.scrollbar_drag = Some(mouse.row);
+                return;
+            }
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            let Some(last_row) = app.scrollbar_drag else {
+                return;
+            };
+            // Dragging down moves towards the newest content (the viewport
+            // counts its scroll from the bottom).
+            let delta = i64::from(mouse.row) - i64::from(last_row);
+            if delta > 0 {
+                app.viewport.scroll_down(delta as usize);
+            } else if delta < 0 {
+                app.viewport.scroll_up((-delta) as usize);
+            }
+            app.scrollbar_drag = Some(mouse.row);
+            return;
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            app.scrollbar_drag = None;
+            return;
+        }
+        _ => return,
+    }
     if let Some(index) =
         render::collapsible_header_at(app, terminal_view.as_ref(), area, mouse.row, mouse.column)
     {
