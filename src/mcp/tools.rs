@@ -131,6 +131,7 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": USER_PROMPT,
+            "title": "Ask the user a question",
             "description": "Ask the user a freeform question and return their answer as text.",
             "inputSchema": {
                 "type": "object",
@@ -146,6 +147,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": MULTIPLE_CHOICE,
+            "title": "Ask the user to pick an option",
             "description": "Ask the user to pick one of several options. The answer may be freeform text when `allow_freeform` is true (the default).",
             "inputSchema": {
                 "type": "object",
@@ -439,6 +441,7 @@ mod tests {
         for tool in definitions.as_array().unwrap() {
             assert!(tool["inputSchema"]["type"] == "object");
             assert!(tool["description"].as_str().is_some());
+            assert!(tool["title"].as_str().is_some());
         }
     }
 
